@@ -215,6 +215,9 @@ private def compositeFieldExpr (field : Pgx.CompositeFieldIR) : String :=
   let collation := optionExpr (field.collation.map collationKeyExpr)
   recordExpr s!"name := {stringLiteral field.name}, ordinal := {field.ordinal}, ty := {typeRefExpr field.ty}, collation := {collation}"
 
+private def domainCheckDescExpr (check : Pgx.DomainConstraintIR) : String :=
+  recordExpr s!"name := {stringLiteral check.name}, definition := {stringLiteral check.source}, validated := {boolExpr check.validated}"
+
 private def typeDescExpr (db : Pgx.DatabaseIR) (key : Pgx.TypeKey) : String :=
   match db.enum? key with
   | some value =>
@@ -223,7 +226,8 @@ private def typeDescExpr (db : Pgx.DatabaseIR) (key : Pgx.TypeKey) : String :=
   | none =>
       match db.domain? key with
       | some value =>
-          recordExpr s!"key := {typeKeyExpr key}, base := some ({typeRefExpr value.base}), notNull := {boolExpr value.notNull}"
+          let checks := arrayExpr (value.localConstraints.map domainCheckDescExpr)
+          recordExpr s!"key := {typeKeyExpr key}, base := some ({typeRefExpr value.base}), notNull := {boolExpr value.notNull}, collationDeterministic := {boolExpr value.collationDeterministic}, domainCollation := {optionExpr (value.collation.map collationKeyExpr)}, domainChecks := {checks}"
       | none =>
           match db.array? key with
           | some value =>
@@ -251,7 +255,7 @@ private def sessionExpr (session : Pgx.SessionContract) : String :=
   recordExpr s!"searchPath := {searchPath}, timezone := {stringLiteral session.timezone}, encoding := {stringLiteral session.encoding}, standardConformingStrings := {boolExpr session.standardConformingStrings}"
 
 private def staticColumnExpr (column : Pgx.RelationColumnIR) : String :=
-  recordExpr s!"name := {stringLiteral column.name}, ordinal := {column.ordinal}, ty := {typeRefExpr column.ty}, nullable := {boolExpr column.nullable}"
+  recordExpr s!"name := {stringLiteral column.name}, ordinal := {column.ordinal}, ty := {typeRefExpr column.ty}, nullable := {boolExpr column.nullable}, collationDeterministic := {boolExpr column.collationDeterministic}, collation := {optionExpr (column.collation.map collationKeyExpr)}"
 
 private def relationKindExpr : Pgx.RelationKind → String
   | .table => "table"
@@ -626,6 +630,9 @@ private def validateScalarRefinementTypmod (db : Pgx.DatabaseIR) (ref : Pgx.Type
     match Pgx.Constraint.decodeIntervalPrecisionTypmod ref.typmod with
     | .ok _ => pure ()
     | .error error => throw (.malformedIR context (toString error))
+    match Pgx.Constraint.decodeIntervalField ref.typmod with
+    | .ok _ => pure ()
+    | .error error => throw (.malformedIR context (toString error))
   else
     pure ()
 
@@ -657,12 +664,13 @@ private def validateDomainConstraints (db : Pgx.DatabaseIR)
     throw (.malformedIR s!"domain {domain.key}"
       "raw and typed local constraint definitions differ")
   for constraint in domain.localConstraints do
-    match Pgx.Codegen.ConstraintParser.parseDomainCheck domain db.enums db.domains
+    match Pgx.Codegen.ConstraintParser.parseDomainCheckForEmission domain db.enums db.domains
         constraint.source with
     | .error diagnostic =>
         throw (.unsupportedConstraint s!"domain {domain.key} constraint {constraint.name}"
           (toString diagnostic))
-    | .ok parsed =>
+    | .ok emission =>
+        let parsed := emission.checked.parsed
         unless parsed.validated == constraint.validated do
           throw (.malformedIR s!"domain {domain.key} constraint {constraint.name}"
             "NOT VALID suffix differs from catalog validation metadata")
@@ -683,10 +691,11 @@ private def validateRelationConstraints (db : Pgx.DatabaseIR) :
       let some expression := constraint.localExpression
         | throw (.malformedIR s!"constraint {constraint.name}"
             "check has no typed local expression")
-      match Pgx.Codegen.ConstraintParser.parseTableCheck relation db.enums db.domains source with
+      match Pgx.Codegen.ConstraintParser.parseTableCheckForEmission relation db.enums db.domains source with
       | .error diagnostic =>
           throw (.unsupportedConstraint s!"constraint {constraint.name}" (toString diagnostic))
-      | .ok parsed =>
+      | .ok emission =>
+          let parsed := emission.checked.parsed
           unless parsed.validated == constraint.validated do
             throw (.malformedIR s!"constraint {constraint.name}"
               "NOT VALID suffix differs from catalog validation metadata")
@@ -1294,10 +1303,68 @@ private structure GeneratedIntegerRange where
   upper : Option GeneratedRangeBound := none
   deriving Repr, BEq, Inhabited
 
+private structure SourceEvidence where
+  context : Pgx.Constraint.SourceMeaning.Context
+  source : String
+  sourceTree : Pgx.Constraint.SourceSyntax.Expr
+  validated : Bool
+  meaning : Pgx.Constraint.SourceMeaning.Truth
+  columnNamesMap : List (String × String) := []
+
+private def tableEvidence (relation : Pgx.RelationIR) (db : Pgx.DatabaseIR)
+    (source : String) : Except CodegenError SourceEvidence := do
+  match Pgx.Codegen.ConstraintParser.parseTableCheckForEmission relation db.enums db.domains source with
+  | .error error => throw (.unsupportedConstraint relation.key.display (toString error))
+  | .ok checked => pure {
+      context := .forTable relation db.enums db.domains
+      source
+      sourceTree := checked.checked.sourceTree
+      validated := checked.checked.parsed.validated
+      meaning := checked.translation.denotation.meaning
+    }
+
+private def domainEvidence (domain : Pgx.DomainIR) (db : Pgx.DatabaseIR)
+    (source : String) : Except CodegenError SourceEvidence := do
+  match Pgx.Codegen.ConstraintParser.parseDomainCheckForEmission domain db.enums db.domains source with
+  | .error error => throw (.unsupportedConstraint domain.key.display (toString error))
+  | .ok checked => pure {
+      context := .forDomain domain db.enums db.domains
+      source
+      sourceTree := checked.checked.sourceTree
+      validated := checked.checked.parsed.validated
+      meaning := checked.translation.denotation.meaning
+    }
+
+private def queryEvidence (query : Pgx.QueryIR) (constraint : Pgx.QueryConstraintIR)
+    (db : Pgx.DatabaseIR) : Except CodegenError SourceEvidence := do
+  let some relation := db.relations.find? (·.key == constraint.relation)
+    | throw (.unsupportedConstraint query.name "projected CHECK has no source relation")
+  let evidence ← tableEvidence relation db constraint.source
+  let columnNamesMap := query.columns.toList.filterMap fun column => do
+    let origin ← column.origin
+    if origin.relation == relation.key then some (origin.name, column.name) else none
+  pure { evidence with columnNamesMap }
+
+private structure GeneratedSqlProof where
+  context : String
+  source : String
+  sourceTree : String
+  validated : Bool
+  meaning : String
+  emittedMeaning : String
+  columnNamesMap : Option String := none
+  environment : String
+  certificate : String
+  nullableInputs : Array String := #[]
+
+private def leanLiteral [Repr α] (value : α) : String :=
+  (repr value).pretty 1000000000
+
 private structure GeneratedCheck where
   name : String
   evaluate : String
   integerRange : Option GeneratedIntegerRange := none
+  sqlProof : Option GeneratedSqlProof := none
   deriving Inhabited
 
 private def semanticTypeName (context : String) : Pgx.Constraint.ScalarType →
@@ -1666,13 +1733,135 @@ private partial def compileTruthExpr (plan : NamingPlan) (db : Pgx.DatabaseIR)
       let value ← compileTruthExpr plan db scope context value
       pure s!"({value}).map Pgx.Constraint.SqlTruth.negate"
 
+private def atomConstructor (semanticType : String) : String :=
+  "Pgx.Constraint.SourceMeaning.Atom." ++ match semanticType with
+    | "Bool" => "boolean"
+    | "Int" => "integer"
+    | _ => "text"
+
+private def inputExpressions : Pgx.Constraint.ValueExpr → Array Pgx.Constraint.ValueExpr
+  | value@(.column ..) | value@(.domainValue ..) => #[value]
+  | .literal .. => #[]
+  | .cast _ value _ | .neg value _ | .charLength value _ | .btrim value _ => inputExpressions value
+  | .add left right _ | .sub left right _ | .position left right _ =>
+      inputExpressions left ++ inputExpressions right
+
+private def truthInputExpressions : Pgx.Constraint.TruthExpr → Array Pgx.Constraint.ValueExpr
+  | .constant _ => #[]
+  | .fromBoolean value | .isNull value | .isNotNull value => inputExpressions value
+  | .compare _ left right => inputExpressions left ++ inputExpressions right
+  | .and left right | .or left right => truthInputExpressions left ++ truthInputExpressions right
+  | .not value => truthInputExpressions value
+
+private def observation (plan : NamingPlan) (db : Pgx.DatabaseIR)
+    (scope : ExprScope) (context : String) (value : Pgx.Constraint.ValueExpr) :
+    Except CodegenError (String × String × String × Option String) := do
+  let (key, binding) ← match value with
+    | .column name _ _ => pure (s!".column {stringLiteral name}", ← findBinding scope name context)
+    | .domainValue _ _ =>
+        let some binding := scope.domainValue
+          | throw (.malformedIR context "source certificate VALUE has no binding")
+        pure (".domain", binding)
+    | _ => throw (.malformedIR context "source certificate expected a scalar observation")
+  let semanticType ← semanticTypeName context value.type
+  let payload ← optionValueExpression plan db binding semanticType context
+  pure (key, payload, atomConstructor semanticType,
+    if binding.nullable then some binding.access else none)
+
+private def compileEnvironment (plan : NamingPlan) (db : Pgx.DatabaseIR)
+    (scope : ExprScope) (context : String) (expression : Pgx.Constraint.TruthExpr) :
+    Except CodegenError (String × Array String) := do
+  let mut seen : Array String := #[]
+  let mut cases : Array String := #[]
+  let mut nullableInputs : Array String := #[]
+  for value in truthInputExpressions expression do
+    let (key, payload, embed, nullable) ← observation plan db scope context value
+    unless seen.contains key do
+      seen := seen.push key
+      cases := cases.push s!"| {key} => ({payload}).map {embed}"
+      if let some access := nullable then nullableInputs := nullableInputs.push access
+  let fallback := if seen.contains ".domain" then
+      "| .column _ => none" else "| _ => none"
+  pure ("(fun key => match key with " ++ String.intercalate " " cases.toList ++
+    " " ++ fallback ++ ")", nullableInputs)
+
+private def compileValueCertificate (plan : NamingPlan) (db : Pgx.DatabaseIR)
+    (scope : ExprScope) (context : String) : Pgx.Constraint.ValueExpr → Except CodegenError String
+  | value@(.column ..) | value@(.domainValue ..) => do
+      let (key, payload, embed, _) ← observation plan db scope context value
+      pure s!"Pgx.Constraint.SourceEvaluation.input ({key}) environment ({payload}) {embed} (by rfl)"
+  | value@(.literal literal ty) => do
+      let carrier ← semanticTypeName context ty
+      let payload ← match literal with
+        | .null => pure s!"(none : Option {carrier})"
+        | .boolean value => pure s!"some ({boolExpr value})"
+        | .integer value => pure s!"some ({value})"
+        | .text value | .enumeration _ value => pure s!"some ({stringLiteral value})"
+        | .numeric _ => throw (.unsupportedConstraint context "numeric source certificate")
+      let _ := value
+      pure s!"Pgx.Constraint.SourceEvaluation.literal environment ({payload}) {atomConstructor carrier}"
+  | .cast _ value _ => compileValueCertificate plan db scope context value
+  | .charLength value _ => do
+      pure s!"Pgx.Constraint.SourceEvaluation.charLength ({← compileValueCertificate plan db scope context value})"
+  | .btrim value _ => do
+      pure s!"Pgx.Constraint.SourceEvaluation.btrim ({← compileValueCertificate plan db scope context value})"
+  | .position left right _ => do
+      pure s!"Pgx.Constraint.SourceEvaluation.position ({← compileValueCertificate plan db scope context left}) ({← compileValueCertificate plan db scope context right})"
+  | .neg .. | .add .. | .sub .. =>
+      throw (.unsupportedConstraint context "arithmetic has no executable source certificate")
+
+private def compileTruthCertificate (plan : NamingPlan) (db : Pgx.DatabaseIR)
+    (scope : ExprScope) (context : String) : Pgx.Constraint.TruthExpr → Except CodegenError String
+  | .constant value =>
+      pure s!"Pgx.Constraint.SourceEvaluation.constant environment ({optionExpr (value.map boolExpr)})"
+  | .fromBoolean value => do
+      pure s!"Pgx.Constraint.SourceEvaluation.boolean ({← compileValueCertificate plan db scope context value})"
+  | .compare operator left right => do
+      let carrier ← semanticTypeName context left.type
+      let operation := if carrier = "Int" then s!"compareInteger .{comparisonName operator}"
+        else (if operator = .eq then "equal" else "notEqual") ++
+          (if carrier = "Bool" then "Boolean" else "Text")
+      pure s!"Pgx.Constraint.SourceEvaluation.{operation} ({← compileValueCertificate plan db scope context left}) ({← compileValueCertificate plan db scope context right})"
+  | .isNull value => do
+      pure s!"Pgx.Constraint.SourceEvaluation.isNull false ({← compileValueCertificate plan db scope context value})"
+  | .isNotNull value => do
+      pure s!"Pgx.Constraint.SourceEvaluation.isNull true ({← compileValueCertificate plan db scope context value})"
+  | .and left right => do
+      pure s!"Pgx.Constraint.SourceEvaluation.and ({← compileTruthCertificate plan db scope context left}) ({← compileTruthCertificate plan db scope context right})"
+  | .or left right => do
+      pure s!"Pgx.Constraint.SourceEvaluation.or ({← compileTruthCertificate plan db scope context left}) ({← compileTruthCertificate plan db scope context right})"
+  | .not value => do
+      pure s!"Pgx.Constraint.SourceEvaluation.not ({← compileTruthCertificate plan db scope context value})"
+
 private def compileGeneratedCheck (plan : NamingPlan) (db : Pgx.DatabaseIR)
     (scope : ExprScope) (context name : String)
-    (expression : Pgx.Constraint.TruthExpr) : Except CodegenError GeneratedCheck := do
+    (expression : Pgx.Constraint.TruthExpr) (source : Option SourceEvidence := none) :
+    Except CodegenError GeneratedCheck := do
+  let sqlProof ← match source with
+    | none => pure none
+    | some source => do
+        let some meaning := Pgx.Constraint.SourceMeaning.lowerTruth expression
+          | throw (.unsupportedConstraint context "expression has no source denotation")
+        unless meaning = source.meaning.rename (Pgx.Constraint.SourceMeaning.renameColumns source.columnNamesMap) do
+          throw (.unsupportedConstraint context "projected CHECK differs from the recognized source denotation")
+        let (environment, nullableInputs) ← compileEnvironment plan db scope context expression
+        pure (some {
+          context := leanLiteral source.context
+          source := source.source
+          sourceTree := leanLiteral source.sourceTree
+          validated := source.validated
+          meaning := leanLiteral source.meaning
+          emittedMeaning := leanLiteral meaning
+          columnNamesMap := if source.columnNamesMap.isEmpty then none else some (leanLiteral source.columnNamesMap)
+          environment
+          nullableInputs
+          certificate := ← compileTruthCertificate plan db scope context expression
+        })
   pure {
     name
     evaluate := ← compileTruthExpr plan db scope context expression
     integerRange := ← compileIntegerRange? plan db scope context expression
+    sqlProof
   }
 
 private def scalarTypmodCheck? (ref : Pgx.TypeRef) (access : String)
@@ -1864,6 +2053,96 @@ private def emitConversionAccessor (publicType : String) (checkCount index : Nat
         ""
       ]
 
+private def emitSqlProof (dataType : String) (index : Nat) (check : GeneratedCheck)
+    (proof : GeneratedSqlProof) : List String := Id.run do
+  let denotation := s!"Pgx.Constraint.SourceMeaning.Denotation sourceContext{index} sourceText{index} sourceValidated{index}"
+  let observedEnvironment := match proof.columnNamesMap with
+    | none => proof.environment
+    | some columnNamesMap => s!"(fun key => ({proof.environment}) (Pgx.Constraint.SourceMeaning.renameColumns ({columnNamesMap}) key))"
+  let mut lines := [
+    s!"/-- Checked catalog context and normalized source for CHECK {index}; proof-side only. -/",
+    s!"@[expose] meta def sourceContext{index} : Pgx.Constraint.SourceMeaning.Context := {proof.context}",
+    s!"@[expose] meta def sourceText{index} : String := {stringLiteral proof.source}",
+    s!"@[expose] meta def sourceValidated{index} : Bool := {boolExpr proof.validated}",
+    "",
+    s!"/-- Scalar observations used by the source proof for CHECK {index}. -/",
+    s!"@[expose] meta def sourceEnvironment{index} (value : {dataType}) : Pgx.Constraint.SourceMeaning.Environment :=",
+    s!"  {observedEnvironment}",
+    "",
+    "set_option linter.unusedSimpArgs false in",
+    "/-- The actual emitted CHECK evaluator agrees with its original normalized SQL source. -/",
+    s!"theorem evaluateCheck{index}_source (value : {dataType}) :",
+    s!"    ∃ denotation : {denotation},",
+    s!"      Pgx.Constraint.resultPasses (evaluateCheck{index} value) ↔",
+    s!"        Pgx.Constraint.SourceMeaning.accepts (denotation.meaning.eval (sourceEnvironment{index} value)) := by",
+    s!"  let denotation : {denotation} := " ++ "{",
+    s!"    sourceTree := {proof.sourceTree}",
+    "    recognized := by decide +kernel",
+    s!"    meaning := {proof.meaning}",
+    "    elaborated := by decide +kernel",
+    "  }",
+    "  refine ⟨denotation, ?_⟩",
+    s!"  let environment : Pgx.Constraint.SourceMeaning.Environment := {proof.environment}",
+    s!"  let certificate : Pgx.Constraint.SourceEvaluation.Evaluation ({proof.emittedMeaning}) environment :=",
+    s!"    {proof.certificate}",
+    s!"  change Pgx.Constraint.resultPasses (evaluateCheck{index} value) ↔",
+    s!"    Pgx.Constraint.SourceMeaning.accepts (({proof.meaning} : Pgx.Constraint.SourceMeaning.Truth).eval {observedEnvironment})"
+  ]
+  if let some columnNamesMap := proof.columnNamesMap then
+    lines := lines ++ [
+      "  have accepted := certificate.acceptance",
+      s!"  have projected : ({proof.emittedMeaning} : Pgx.Constraint.SourceMeaning.Truth) =",
+      s!"      ({proof.meaning} : Pgx.Constraint.SourceMeaning.Truth).rename (Pgx.Constraint.SourceMeaning.renameColumns ({columnNamesMap})) := by decide +kernel",
+      s!"  have sourceEqual : ({proof.emittedMeaning} : Pgx.Constraint.SourceMeaning.Truth).eval environment =",
+      s!"      ({proof.meaning} : Pgx.Constraint.SourceMeaning.Truth).eval (fun key => environment (Pgx.Constraint.SourceMeaning.renameColumns ({columnNamesMap}) key)) := by",
+      "    exact (congrArg (fun meaning => meaning.eval environment) projected).trans",
+      s!"      (Pgx.Constraint.SourceMeaning.Truth.eval_rename (Pgx.Constraint.SourceMeaning.renameColumns ({columnNamesMap})) environment ({proof.meaning}))",
+      "  rw [sourceEqual] at accepted",
+      "  apply Iff.trans ?_ accepted"
+    ]
+  else
+    lines := lines ++ ["  apply Iff.trans ?_ certificate.acceptance"]
+  for i in [0:proof.nullableInputs.size] do
+    let indentation := if i = 0 then "  · " else "    "
+    lines := lines ++ [s!"{indentation}cases observed{i} : ({proof.nullableInputs[i]!}) <;>"]
+  let constructorNames := ["input", "literal", "charLength", "btrim", "position", "constant",
+    "boolean", "equalBoolean", "equalInteger", "equalText", "compareInteger", "notEqualBoolean",
+    "notEqualText", "isNull", "and", "or", "not", "Evaluation.result", "equalValues", "integerOrder",
+    "bind_ok", "map_ok", "pure_ok", "ofOptionBool_toOptionBool", "ofOptionBool_not",
+    "compareNullable_integer", "equalNullable_values", "checkPasses_conjunction",
+    "checkPasses_disjunction", "checkPasses_some", "checkPasses_negate_some",
+    "checkPasses_true", "checkPasses_false", "checkPasses_unknown", "checkPasses_none", "resultPasses_ok"]
+  let mut simpNames := [s!"evaluateCheck{index}", "certificate", "environment"] ++
+    constructorNames.map ("Pgx.Constraint.SourceEvaluation." ++ ·) ++
+    ["Pgx.Constraint.SqlTruth.isNull", "Pgx.Constraint.SqlTruth.isNotNull",
+     "Pgx.Constraint.notEqualNullable", "Pgx.Constraint.SourceMeaning.lowerOrder",
+     "Pgx.Constraint.liftNullable", "Pgx.Constraint.liftNullable₂",
+     "Except.bind", "Except.map", "Except.pure"]
+  for i in [0:proof.nullableInputs.size] do simpNames := simpNames ++ [s!"observed{i}"]
+  if let some range := check.integerRange then
+    simpNames := simpNames ++ [s!"integerRange{index}",
+      "Pgx.Constraint.IntegerRange.resultPasses_evaluateValue_iff",
+      "Pgx.Constraint.IntegerRange.resultPasses_evaluateNullable_iff",
+      "Pgx.Constraint.IntegerRange.HoldsValue", "Pgx.Constraint.IntegerRange.HoldsNullable",
+      "Pgx.Constraint.IntegerRange.lowerPasses", "Pgx.Constraint.IntegerRange.upperPasses",
+      s!"Pgx.Constraint.SourceEvaluation.{range.nativeType.toLower}_compare",
+      "Int.compare_eq_lt", "Int.compare_ne_gt", "Bool.beq_eq_decide_eq"]
+  let indentation := if proof.nullableInputs.isEmpty then "  · " else "    "
+  lines := lines ++ [indentation ++ "simp [" ++ String.intercalate ", " simpNames ++ "] <;> first | rfl | omega", ""]
+  lines := lines ++ [
+    "/-- A lawful PostgreSQL/codec scalar observation transports the source contract to the observed row. -/",
+    s!"theorem evaluateCheck{index}_observed (value : {dataType})",
+    "    (observed : Pgx.Constraint.SourceMeaning.Environment)",
+    s!"    (_representable : sourceContext{index}.Observes observed)",
+    s!"    (sameValues : sourceEnvironment{index} value = observed) :",
+    s!"    ∃ denotation : {denotation},",
+    s!"      Pgx.Constraint.resultPasses (evaluateCheck{index} value) ↔",
+    "        Pgx.Constraint.SourceMeaning.accepts (denotation.meaning.eval observed) := by",
+    s!"  simpa only [sameValues] using evaluateCheck{index}_source value",
+    ""
+  ]
+  return lines
+
 private def emitValidator (dataType publicType : String)
     (checks : Array GeneratedCheck) : List String := Id.run do
   let mut lines : List String := []
@@ -1882,6 +2161,8 @@ private def emitValidator (dataType publicType : String)
       s!"  {specializedEvaluateExpr i check}",
       ""
     ]
+    if let some proof := check.sqlProof then
+      lines := lines ++ emitSqlProof dataType i check proof
     predicates := predicates.push (specializedPredicateExpr i check)
   let checkExprs := checks.mapIdx fun i check =>
     recordExpr s!"name := {stringLiteral check.name}, evaluate := evaluateCheck{i}"
@@ -1950,6 +2231,27 @@ private def emitValidator (dataType publicType : String)
     "    specializedDecidable specializedPred_iff_validPred firstViolation valid",
     ""
   ]
+  let sourceIndices := (List.range checks.size).filter fun index => checks[index]!.sqlProof.isSome
+  if !sourceIndices.isEmpty then
+    let mut sourcePredicates : List String := []
+    for index in [0:checks.size] do
+      sourcePredicates := sourcePredicates ++ [if checks[index]!.sqlProof.isSome then
+        s!"Pgx.Constraint.SourceMeaning.accepts (denotation{index}.meaning.eval (sourceEnvironment{index} value))"
+        else s!"Pgx.Constraint.resultPasses (evaluateCheck{index} value)"]
+    lines := lines ++ [
+      "/-- The complete validator is exactly the conjunction of recognized SQL CHECK meanings and storage refinements. -/",
+      s!"theorem validPred_source (value : {dataType}) :"
+    ]
+    for index in sourceIndices do
+      if checks[index]!.sqlProof.isSome then
+        lines := lines ++ [s!"    ∃ denotation{index} : Pgx.Constraint.SourceMeaning.Denotation sourceContext{index} sourceText{index} sourceValidated{index},"]
+    lines := lines ++ [s!"      ValidPred value ↔ {conjunctionExpr sourcePredicates} := by"]
+    for index in sourceIndices do
+      lines := lines ++ [s!"  obtain ⟨denotation{index}, source{index}⟩ := evaluateCheck{index}_source value"]
+    lines := lines ++ ["  refine ⟨" ++ String.intercalate ", "
+      (sourceIndices.map fun index => s!"denotation{index}") ++ ", ?_⟩",
+      "  simp [ValidPred, checks, Pgx.Constraint.Valid, " ++ String.intercalate ", "
+        (sourceIndices.map fun index => s!"source{index}") ++ "]", ""]
   let mut emittedAccessors : Array String := #[]
   for i in [0:checks.size] do
     if let some range := checks[i]!.integerRange then
@@ -2374,7 +2676,8 @@ private def emitDomain (plan : NamingPlan) (db : Pgx.DatabaseIR)
   let mut checks : Array GeneratedCheck := #[]
   for constraint in value.localConstraints do
     checks := checks.push (← compileGeneratedCheck plan db scope
-      s!"{context} constraint {constraint.name}" constraint.name constraint.expression)
+      s!"{context} constraint {constraint.name}" constraint.name constraint.expression
+      (some (← domainEvidence value db constraint.source)))
   if let some check := typmodCheck? db value.base "value.toBase" false
       s!"{value.key.display} type modifier" then
     checks := checks.push check
@@ -2450,6 +2753,7 @@ private def emitTypes (plan : NamingPlan) (db : Pgx.DatabaseIR) :
     lines := lines ++ ["public import " ++ moduleName]
   lines := lines ++ [
     "public import Pgx.Constraint.Semantics",
+    "public meta import Pgx.Constraint.SourceEvaluation",
     "public import Pgx.Typed",
     "",
     "public section",
@@ -2512,7 +2816,8 @@ private def emitRelation (plan : NamingPlan) (db : Pgx.DatabaseIR)
         | throw (.malformedIR s!"constraint {constraint.name}"
             "validated check has no typed local expression")
       checks := checks.push (← compileGeneratedCheck plan db scope
-        s!"relation {relation.key} constraint {constraint.name}" constraint.name expression)
+        s!"relation {relation.key} constraint {constraint.name}" constraint.name expression
+        (some (← tableEvidence relation db (constraint.expression.getD ""))))
   for i in [0:relation.columns.size] do
     let column := relation.columns[i]!
     if let some check := typmodCheck? db column.ty s!"value.{names[i]!}"
@@ -2553,6 +2858,7 @@ private def emitSchema (plan : NamingPlan) (db : Pgx.DatabaseIR) :
   let mut lines : List String := [
     generatedHeader,
     s!"public import {plan.modulePrefix}.Types",
+    s!"public meta import {plan.modulePrefix}.Types",
     "",
     "public section",
     "",
@@ -3114,7 +3420,8 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
   let mut checks : Array GeneratedCheck := #[]
   for constraint in query.localConstraints do
     checks := checks.push (← compileGeneratedCheck plan db scope
-      s!"query {query.name} constraint {constraint.name}" constraint.name constraint.expression)
+      s!"query {query.name} constraint {constraint.name}" constraint.name constraint.expression
+      (some (← queryEvidence query constraint db)))
   for i in [0:query.columns.size] do
     let column := query.columns[i]!
     if column.logicalType.isNone then
@@ -3124,6 +3431,7 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
   let mut lines : List String := [
     generatedHeader,
     s!"public import {plan.modulePrefix}.Schema",
+    s!"public meta import {plan.modulePrefix}.Schema",
     "",
     "public section",
     "",

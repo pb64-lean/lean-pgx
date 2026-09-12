@@ -20,6 +20,27 @@ private def numeric (source : String) : Pg.PgNumeric :=
   | .ok value => value
   | .error _ => default
 
+private def intervalFields : IO Unit := do
+  let year : Option Int32 := some (4 * 65536 + 65535)
+  let month : Option Int32 := some (2 * 65536 + 65535)
+  let day : Option Int32 := some (8 * 65536 + 65535)
+  let hour : Option Int32 := some (1032 * 65536 + 65535)
+  let minute : Option Int32 := some (3080 * 65536 + 65535)
+  assert! okEq (evaluatePgIntervalPrecisionTypmod year (some { months := -24 })) .true
+  assert! okEq (evaluatePgIntervalPrecisionTypmod year (some { months := 25 })) .false
+  assert! okEq (evaluatePgIntervalPrecisionTypmod year (some { months := 24, days := 1 })) .false
+  assert! okEq (evaluatePgIntervalPrecisionTypmod month (some { months := 25 })) .true
+  assert! okEq (evaluatePgIntervalPrecisionTypmod month (some { days := -1 })) .false
+  assert! okEq (evaluatePgIntervalPrecisionTypmod day (some { months := 2, days := -3 })) .true
+  assert! okEq (evaluatePgIntervalPrecisionTypmod day (some { micros := 1 })) .false
+  assert! okEq (evaluatePgIntervalPrecisionTypmod hour (some { micros := -7200000000 })) .true
+  assert! okEq (evaluatePgIntervalPrecisionTypmod hour (some { micros := 3660000000 })) .false
+  assert! okEq (evaluatePgIntervalPrecisionTypmod minute (some { micros := -3660000000 })) .true
+  assert! okEq (evaluatePgIntervalPrecisionTypmod minute (some { micros := -3660000001 })) .false
+  assert! failed (evaluatePgIntervalPrecisionTypmod (some 65535) (some {}))
+  for mask in [4, 2, 6, 8, 1024, 1032, 2048, 3072, 3080, 4096, 6144, 7168, 7176, 32767] do
+    assert! (decodeRawIntervalField (Int32.ofInt (mask * 65536 + 65535))).isOk
+
 def main : IO UInt32 := do
   -- PostgreSQL stores varchar(n)/bpchar(n) as n + the four-byte varlena
   -- header.  Both canonical `none` and the raw sentinel -1 are unbounded.
@@ -165,6 +186,7 @@ def main : IO UInt32 := do
   assert! okEq (evaluateIntervalPrecisionTypmod (some 2147418115) none) .unknown
   assert! okEq (evaluatePgIntervalPrecisionTypmod (some 2147418115)
     (some { micros := 123000 })) .true
+  intervalFields
   return 0
 
 end Pgx.Test.Typmod

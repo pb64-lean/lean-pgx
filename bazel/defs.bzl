@@ -789,6 +789,7 @@ _POSTGRES_BY_MAJOR = {
 }
 
 _PGX_CONSTRAINT_SEMANTICS = Label("//lean/Pgx/Constraint:semantics")
+_PGX_SOURCE_EVALUATION = Label("//lean/Pgx/Constraint:source_evaluation")
 _PGX_LOGIC = Label("//lean/Pgx/Logic:logic")
 _PGX_TYPED = Label("//lean:pg_typed")
 
@@ -881,6 +882,7 @@ def lean_pg_library(
         deps = [
             _PGX_TYPED,
             _PGX_CONSTRAINT_SEMANTICS,
+            _PGX_SOURCE_EVALUATION,
             _PGX_LOGIC,
         ] + (deps or []),
         visibility = visibility,

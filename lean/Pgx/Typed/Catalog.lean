@@ -1,6 +1,9 @@
 module
 
 public import Pgx.Typed.Descriptors
+public import Pgx.Typed.Preparation
+public import Pgx.Typed.CatalogContract
+public import Pgx.Typed.Session
 public import Pg.Connection
 
 public section
@@ -20,12 +23,6 @@ open Std.Async
 
 private def drift (message : String) : Error :=
   .schemaDrift message
-
-private def sqlLiteral (value : String) : String :=
-  "'" ++ value.replace "'" "''" ++ "'"
-
-private def sqlIdentifier (value : String) : String :=
-  "\"" ++ value.replace "\"" "\"\"" ++ "\""
 
 private def queryOne (conn : Pg.Connection) (context sql : String) :
     Async (Except Error Pg.Rows) := do
@@ -155,116 +152,17 @@ private def parseViewCheckOption (context : String) : String →
   | "cascaded" => pure .cascaded
   | value => throw (drift s!"{context}: unknown view check option {value}")
 
-private def setConfig (conn : Pg.Connection) (name value : String) :
-    Async (Except Error Unit) := do
-  let sql := s!"SELECT pg_catalog.set_config({sqlLiteral name}, {sqlLiteral value}, false)"
-  match ← queryOne conn s!"install session setting {name}" sql with
-  | .error error => pure (.error error)
-  | .ok rows =>
-    if rows.rows.size == 1 then pure (.ok ())
-    else pure (.error (drift
-      s!"install session setting {name}: expected one row, received {rows.rows.size}"))
 
-private def currentSetting (conn : Pg.Connection) (name : String) :
-    Async (Except Error String) := do
-  let sql := s!"SELECT pg_catalog.current_setting({sqlLiteral name})"
-  match ← queryOne conn s!"read session setting {name}" sql with
-  | .error error => pure (.error error)
-  | .ok rows =>
-    let some row := rows.rows[0]?
-      | return .error (drift s!"read session setting {name}: no row returned")
-    if rows.rows.size != 1 then
-      return .error (drift
-        s!"read session setting {name}: expected one row, received {rows.rows.size}")
-    pure (cell s!"read session setting {name}" row 0)
-
-private def validateServerMajor (db : DatabaseDesc) (conn : Pg.Connection) :
-    Async (Except Error Nat) := do
-  match ← currentSetting conn "server_version_num" with
-  | .error error => pure (.error error)
-  | .ok version =>
-    match parseNat "server_version_num" version with
-    | .error error => pure (.error error)
-    | .ok versionNumber =>
-      let major := versionNumber / 10000
-      if major != 17 && major != 18 then
-        pure (.error (drift
-          s!"unsupported PostgreSQL server major {major}; this runtime understands only 17 and 18"))
-      else if db.serverMajors.contains major then
-        pure (.ok major)
-      else
-        pure (.error (drift
-          s!"unsupported PostgreSQL server major {major}; expected one of {repr db.serverMajors}"))
-
-private def installSession (db : DatabaseDesc) (conn : Pg.Connection) :
-    Async (Except Error Unit) := do
-  -- The catalog protocol and generated codecs require UTF-8.  Refuse a
-  -- descriptor that would make the next server response undecodable.
-  unless db.session.encoding.toUpper == "UTF8" do
-    return .error (drift
-      s!"unsupported client encoding in generated contract: {db.session.encoding}")
-  let searchPath := String.intercalate ", "
-    (db.session.searchPath.map sqlIdentifier).toList
-  match ← setConfig conn "search_path" searchPath with
-  | .error error => return .error error
-  | .ok () => pure ()
-  match ← setConfig conn "TimeZone" db.session.timezone with
-  | .error error => return .error error
-  | .ok () => pure ()
-  match ← setConfig conn "client_encoding" db.session.encoding with
-  | .error error => return .error error
-  | .ok () => pure ()
-  match ← setConfig conn "standard_conforming_strings"
-      (if db.session.standardConformingStrings then "on" else "off") with
-  | .error error => return .error error
-  | .ok () => pure ()
-
-  match ← currentSetting conn "TimeZone" with
-  | .error error => return .error error
-  | .ok actual =>
-    unless actual == db.session.timezone do
-      return .error (drift
-        s!"session TimeZone drift: expected {db.session.timezone}, received {actual}")
-  match ← currentSetting conn "client_encoding" with
-  | .error error => return .error error
-  | .ok actual =>
-    unless actual.toUpper == db.session.encoding.toUpper do
-      return .error (drift
-        s!"session client_encoding drift: expected {db.session.encoding}, received {actual}")
-  match ← currentSetting conn "standard_conforming_strings" with
-  | .error error => return .error error
-  | .ok actual =>
-    match parseBool "standard_conforming_strings" actual with
-    | .error error => return .error error
-    | .ok value =>
-      unless value == db.session.standardConformingStrings do
-        return .error (drift
-          s!"session standard_conforming_strings drift: expected \
-            {db.session.standardConformingStrings}, received {actual}")
-
-  match ← queryOne conn "read effective search_path"
-      "SELECT schema_name FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) \
-       WITH ORDINALITY AS path(schema_name, ordinal) ORDER BY ordinal" with
-  | .error error => pure (.error error)
-  | .ok rows =>
-    let mut actual : Array String := #[]
-    for row in rows.rows do
-      match cell "read effective search_path" row 0 with
-      | .error error => return .error error
-      | .ok schema => actual := actual.push schema
-    if actual == db.session.searchPath then
-      pure (.ok ())
-    else
-      pure (.error (drift
-        s!"effective search_path drift: expected {repr db.session.searchPath}, received {repr actual}"))
-
-private structure LiveType where
+structure LiveType where
   key : Pgx.TypeKey
   oid : UInt32
   arrayOid : Option UInt32
   base : Option Pgx.TypeRef
   enumLabels : Array String := #[]
   notNull : Bool
+  collationDeterministic : Bool := true
+  domainCollation : Option Pgx.CollationKey := none
+  domainChecks : Array StaticDomainCheckDesc := #[]
   arrayElement : Option Pgx.TypeRef := none
   arrayDelimiter : Option String := none
   compositeFields : Array Pgx.CompositeFieldIR := #[]
@@ -305,7 +203,8 @@ private def typeCatalogSql : String :=
   "rrns.nspname, rrt.typname, CASE WHEN rrt.oid IS NULL THEN NULL ELSE " ++
   kindSql "rrt" ++ " END, " ++
   "rcns.nspname, rc.collname, ropns.nspname, rop.opcname, " ++
-  "rcanns.nspname, rcan.proname, rdns.nspname, rdiff.proname " ++
+  "rcanns.nspname, rcan.proname, rdns.nspname, rdiff.proname, " ++
+  "COALESCE(tc.collisdeterministic, true)::text, tcns.nspname, tc.collname " ++
   "FROM pg_catalog.pg_type AS t " ++
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = t.typnamespace " ++
   "LEFT JOIN pg_catalog.pg_type AS bt ON bt.oid = NULLIF(t.typbasetype, 0) " ++
@@ -329,6 +228,8 @@ private def typeCatalogSql : String :=
   "LEFT JOIN pg_catalog.pg_namespace AS rcanns ON rcanns.oid = rcan.pronamespace " ++
   "LEFT JOIN pg_catalog.pg_proc AS rdiff ON rdiff.oid = NULLIF(rg.rngsubdiff, 0) " ++
   "LEFT JOIN pg_catalog.pg_namespace AS rdns ON rdns.oid = rdiff.pronamespace " ++
+  "LEFT JOIN pg_catalog.pg_collation AS tc ON tc.oid = NULLIF(t.typcollation, 0) " ++
+  "LEFT JOIN pg_catalog.pg_namespace AS tcns ON tcns.oid = tc.collnamespace " ++
   "ORDER BY ns.nspname, t.typname"
 
 private def enumCatalogSql : String :=
@@ -337,6 +238,23 @@ private def enumCatalogSql : String :=
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = t.typnamespace " ++
   "JOIN pg_catalog.pg_enum AS e ON e.enumtypid = t.oid " ++
   "ORDER BY ns.nspname, t.typname, e.enumsortorder"
+
+private def domainCheckCatalogSql : String :=
+  "SELECT ns.nspname, t.typname, c.conname, " ++
+  "pg_catalog.pg_get_constraintdef(c.oid, true), c.convalidated::text, " ++
+  "(EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS dep " ++
+  "WHERE dep.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass " ++
+  "AND dep.objid = c.oid " ++
+  "AND dep.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass))::text, " ++
+  "(EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS dep " ++
+  "WHERE dep.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass " ++
+  "AND dep.objid = c.oid " ++
+  "AND dep.refclassid = 'pg_catalog.pg_operator'::pg_catalog.regclass))::text " ++
+  "FROM pg_catalog.pg_type AS t " ++
+  "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = t.typnamespace " ++
+  "JOIN pg_catalog.pg_constraint AS c ON c.contypid = t.oid " ++
+  "WHERE c.contype = 'c' " ++
+  "ORDER BY ns.nspname, t.typname, c.conname"
 
 private def compositeCatalogSql : String :=
   "SELECT ns.nspname, t.typname, a.attname, a.attnum::text, " ++
@@ -402,6 +320,12 @@ private def parseLiveType (row : Array (Option ByteArray)) : Except Error LiveTy
       })
     | _, _, _ => throw (drift s!"{context}: incomplete domain base identity")
   let notNull ← parseBool context (← cell context row 9)
+  let collationDeterministic ← parseBool context (← cell context row 31)
+  let typeCollation ← match ← cell? context row 32, ← cell? context row 33 with
+    | none, none => pure none
+    | some schema, some name => pure (some ({ schema, name } : Pgx.CollationKey))
+    | _, _ => throw (drift s!"{context}: incomplete type collation identity")
+  let domainCollation := if kind == .domain then typeCollation else none
   let arrayElement ← optionalTypeRef context row 10
   let arrayDelimiter ← cell? context row 13
   if arrayElement.isSome != arrayDelimiter.isSome then
@@ -448,11 +372,44 @@ private def parseLiveType (row : Array (Option ByteArray)) : Except Error LiveTy
         multirangeRange.isNone do
       throw (drift s!"{context}: non-range type {schema}.{name} carries range metadata")
   pure {
-    key := { schema, name, kind }, oid, arrayOid, base, notNull,
+    key := { schema, name, kind }, oid, arrayOid, base, notNull, collationDeterministic, domainCollation,
     arrayElement, arrayDelimiter, rangeSubtype, rangeMultirange,
     rangeCollation, rangeSubtypeOpclass, rangeCanonical, rangeSubtypeDiff,
     multirangeRange
   }
+
+private def loadDomainChecks (conn : Pg.Connection) (types : Array LiveType) :
+    Async (Except Error (Array LiveType)) := do
+  match ← queryOne conn "read domain constraints" domainCheckCatalogSql with
+  | .error error => pure (.error error)
+  | .ok rows =>
+    let mut types := types
+    for row in rows.rows do
+      let parsed : Except Error (Pgx.TypeKey × StaticDomainCheckDesc) := do
+        let schema ← cell "read domain constraints" row 0
+        let name ← cell "read domain constraints" row 1
+        let checkName ← cell "read domain constraints" row 2
+        let definition ← cell "read domain constraints" row 3
+        let validated ← parseBool "read domain constraints"
+          (← cell "read domain constraints" row 4)
+        let functionDependency ← parseBool "read domain constraints"
+          (← cell "read domain constraints" row 5)
+        let operatorDependency ← parseBool "read domain constraints"
+          (← cell "read domain constraints" row 6)
+        pure ({ schema, name, kind := .domain }, {
+          name := checkName, definition, validated, functionDependency, operatorDependency
+        })
+      match parsed with
+      | .error error => return .error error
+      | .ok (key, check) =>
+        let some index := types.findIdx? (fun value => value.key == key)
+          | return .error (drift s!"domain constraint refers to missing type {key}")
+        let some value := types[index]?
+          | return .error (drift s!"domain type index disappeared for {key}")
+        types := types.set! index { value with
+          domainChecks := value.domainChecks.push check
+        }
+    pure (.ok types)
 
 private def loadTypes (conn : Pg.Connection) :
     Async (Except Error (Array LiveType)) := do
@@ -520,19 +477,21 @@ private def loadTypes (conn : Pg.Connection) :
             types := types.set! index {
               value with compositeFields := value.compositeFields.push field
             }
-        pure (.ok types)
+        loadDomainChecks conn types
 
-private structure LiveColumn where
+structure LiveColumn where
   name : String
   attnum : UInt16
   ty : Pgx.TypeRef
   nullable : Bool
+  collationDeterministic : Bool := true
+  collation : Option Pgx.CollationKey := none
   /-- Relation-level nullability before a domain's own NOT NULL bit is
   folded into `nullable`.  This is the cross-version source for canonical
   relation NOT NULL constraints. -/
   attributeNotNull : Bool
 
-private structure LiveRelation where
+structure LiveRelation where
   key : Pgx.RelationKey
   kind : Pgx.RelationKind
   oid : UInt32
@@ -549,12 +508,15 @@ private def columnCatalogSql : String :=
   "SELECT ns.nspname, c.relname, a.attname, a.attnum::text, " ++
   "tns.nspname, t.typname, " ++ kindSql "t" ++ ", " ++
   "CASE WHEN a.atttypmod = -1 THEN NULL ELSE a.atttypmod::text END, " ++
-  "(NOT (a.attnotnull OR t.typnotnull))::text, a.attnotnull::text " ++
+  "(NOT (a.attnotnull OR t.typnotnull))::text, a.attnotnull::text, " ++
+  "COALESCE(coll.collisdeterministic, true)::text, cns.nspname, coll.collname " ++
   "FROM pg_catalog.pg_class AS c " ++
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = c.relnamespace " ++
   "JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid " ++
   "JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid " ++
   "JOIN pg_catalog.pg_namespace AS tns ON tns.oid = t.typnamespace " ++
+  "LEFT JOIN pg_catalog.pg_collation AS coll ON coll.oid = NULLIF(a.attcollation, 0) " ++
+  "LEFT JOIN pg_catalog.pg_namespace AS cns ON cns.oid = coll.collnamespace " ++
   "WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') " ++
   "AND a.attnum > 0 AND NOT a.attisdropped " ++
   "ORDER BY ns.nspname, c.relname, a.attnum"
@@ -583,9 +545,14 @@ private def parseLiveColumn (row : Array (Option ByteArray)) :
     | some value => some <$> parseInt32 context value
   let nullable ← parseBool context (← cell context row 8)
   let attributeNotNull ← parseBool context (← cell context row 9)
+  let collationDeterministic ← parseBool context (← cell context row 10)
+  let collation ← match ← cell? context row 11, ← cell? context row 12 with
+    | none, none => pure none
+    | some schema, some name => pure (some { schema, name })
+    | _, _ => throw (drift s!"{context}: incomplete column collation identity")
   pure ({ schema := relationSchema, name := relationName }, {
     name, attnum, ty := { key := { schema := typeSchema, name := typeName, kind := typeKind }, typmod },
-    nullable, attributeNotNull
+    nullable, attributeNotNull, collationDeterministic, collation
   })
 
 private def loadRelations (conn : Pg.Connection) :
@@ -705,7 +672,7 @@ end Internal
 
 open Internal
 
-private structure LiveIndex where
+structure LiveIndex where
   oid : UInt32
   key : Pgx.IndexKey
   ir : Pgx.IndexIR
@@ -1572,7 +1539,7 @@ private def loadExtensionTypeOwnership (conn : Pg.Connection)
       | .ok value => ownership := ownership.push value
     pure (.ok ownership)
 
-private def metadataSchemas (db : DatabaseDesc) : Array String := Id.run do
+def metadataSchemas (db : DatabaseDesc) : Array String := Id.run do
   let mut schemas : Array String := #[]
   for relation in db.relations do
     unless schemas.contains relation.key.schema do
@@ -1732,6 +1699,30 @@ def validateExtensionMetadata (db : DatabaseDesc)
 
 end Internal
 
+private def LiveType.observation (actual : LiveType) : TypeObservation := {
+  descriptor := {
+    key := actual.key
+    base := actual.base
+    enumLabels := actual.enumLabels
+    notNull := actual.notNull
+    collationDeterministic := actual.collationDeterministic
+    domainCollation := actual.domainCollation
+    domainChecks := actual.domainChecks
+    arrayElement := actual.arrayElement
+    arrayDelimiter := actual.arrayDelimiter
+    compositeFields := actual.compositeFields
+    rangeSubtype := actual.rangeSubtype
+    rangeMultirange := actual.rangeMultirange
+    rangeCollation := actual.rangeCollation
+    rangeSubtypeOpclass := actual.rangeSubtypeOpclass
+    rangeCanonical := actual.rangeCanonical
+    rangeSubtypeDiff := actual.rangeSubtypeDiff
+    multirangeRange := actual.multirangeRange
+  }
+  oid := actual.oid
+  arrayOid := actual.arrayOid
+}
+
 private def checkTypes (db : DatabaseDesc) (live : Array LiveType) :
     Except Error (Array ResolvedType) := do
   let mut resolved : Array ResolvedType := #[]
@@ -1750,6 +1741,13 @@ private def checkTypes (db : DatabaseDesc) (live : Array LiveType) :
     unless actual.notNull == expected.notNull do
       throw (drift s!"domain nullability drift for {expected.key}: expected \
         {expected.notNull}, received {actual.notNull}")
+    unless actual.collationDeterministic == expected.collationDeterministic do
+      throw (drift s!"type collation determinism drift for {expected.key}")
+    unless canonicalCollation actual.domainCollation == canonicalCollation expected.domainCollation do
+      throw (drift s!"domain collation identity drift for {expected.key}")
+    unless actual.domainChecks.qsort (fun left right => left.name < right.name) ==
+        expected.domainChecks.qsort (fun left right => left.name < right.name) do
+      throw (drift s!"domain CHECK constraint drift for {expected.key}")
     unless actual.arrayElement == expected.arrayElement do
       throw (drift s!"array element drift for {expected.key}: expected \
         {repr expected.arrayElement}, received {repr actual.arrayElement}")
@@ -1780,11 +1778,7 @@ private def checkTypes (db : DatabaseDesc) (live : Array LiveType) :
     unless actual.multirangeRange == expected.multirangeRange do
       throw (drift s!"multirange range drift for {expected.key}: expected \
         {repr expected.multirangeRange}, received {repr actual.multirangeRange}")
-    resolved := resolved.push {
-      expected
-      oid := actual.oid
-      arrayOid := actual.arrayOid
-    }
+    resolved := resolved.push (← actual.observation.resolve expected)
   pure resolved
 
 private def checkColumns (relation : StaticRelationDesc) (actual : LiveRelation) :
@@ -1806,6 +1800,10 @@ private def checkColumns (relation : StaticRelationDesc) (actual : LiveRelation)
     unless expected.nullable == found.nullable do
       throw (drift s!"column nullability drift for {relation.key}.{expected.name}: expected \
         {expected.nullable}, received {found.nullable}")
+    unless expected.collationDeterministic == found.collationDeterministic do
+      throw (drift s!"column collation determinism drift for {relation.key}.{expected.name}")
+    unless canonicalCollation expected.collation == canonicalCollation found.collation do
+      throw (drift s!"column collation identity drift for {relation.key}.{expected.name}")
     resolved := resolved.push { expected, attnum := found.attnum }
   pure resolved
 
@@ -1828,6 +1826,258 @@ private def checkRelations (db : DatabaseDesc) (live : Array LiveRelation) :
     }
   pure resolved
 
+namespace Attachment
+
+def relationObservation (actual : LiveRelation) : CatalogContract.RelationObservation := {
+  descriptor := {
+    key := actual.key
+    kind := actual.kind
+    columns := actual.columns.map fun column => {
+      name := column.name
+      ordinal := column.attnum.toNat
+      ty := column.ty
+      nullable := column.nullable
+      collationDeterministic := column.collationDeterministic
+      collation := column.collation
+    }
+  }
+  oid := actual.oid
+  attnums := actual.columns.map (·.attnum)
+}
+
+def observation (types : Array LiveType) (relations : Array LiveRelation)
+    (indexes : Array LiveIndex) (constraints : Array Pgx.ConstraintIR)
+    (views : Array Pgx.ViewIR) (routines : Array Pgx.RoutineIR)
+    (extensions : Array (String × String)) (ownership : Array Internal.ExtensionTypeOwnership) :
+    CatalogContract.Observation := {
+  types := types.map LiveType.observation
+  relations := relations.map relationObservation
+  constraints
+  indexes := indexes.map (·.ir)
+  views
+  routines
+  extensions
+  ownership := ownership.map fun value => (value.key, value.extension)
+}
+
+/-- Diagnostic checks precede the independent, proof-producing full comparison. -/
+def compare (db : DatabaseDesc) (types : Array LiveType) (relations : Array LiveRelation)
+    (indexes : Array LiveIndex) (constraints : Array Pgx.ConstraintIR)
+    (views : Array Pgx.ViewIR) (routines : Array Pgx.RoutineIR)
+    (extensions : Array (String × String)) (ownership : Array Internal.ExtensionTypeOwnership) :
+    Except Error { catalog : ResolvedCatalog db //
+      CatalogContract.Agrees db (observation types relations indexes constraints views routines extensions ownership) catalog } := do
+  let resolvedTypes ← checkTypes db types
+  let resolvedRelations ← checkRelations db relations
+  validateViewMetadata db.views views
+  validateRoutineMetadata db.routines routines
+  validateIndexMetadata db.indexes (indexes.map (·.ir))
+  validateConstraintMetadata db.constraints constraints
+  validateExtensionMetadata db extensions ownership
+  let catalog ← ResolvedCatalog.create db resolvedTypes resolvedRelations
+  CatalogContract.certify db (observation types relations indexes constraints views routines extensions ownership) catalog
+
+/-- All catalog reads are indexed by the exact physical connection. SQL and
+cell interpretation are leaf contracts; comparisons are executable Lean. -/
+inductive Command (connection : Pg.Connection) where
+  | types
+  | relations
+  | indexes (relations : Array LiveRelation) (types : Array LiveType)
+  | constraints (serverMajor : Nat) (relations : Array LiveRelation)
+      (types : Array LiveType) (indexes : Array LiveIndex)
+  | views (schemas : Array String)
+  | routines (schemas : Array String) (types : Array LiveType)
+  | extensions
+  | ownership (types : Array LiveType)
+
+@[expose] def Value (connection : Pg.Connection) : Command connection → Type
+  | .types => Array LiveType
+  | .relations => Array LiveRelation
+  | .indexes _ _ => Array LiveIndex
+  | .constraints _ _ _ _ => Array Pgx.ConstraintIR
+  | .views _ => Array Pgx.ViewIR
+  | .routines _ _ => Array Pgx.RoutineIR
+  | .extensions => Array (String × String)
+  | .ownership _ => Array Internal.ExtensionTypeOwnership
+
+abbrev Outcome (connection : Pg.Connection) (command : Command connection) :=
+  Except Error (Value connection command)
+
+def relevantRelations (db : DatabaseDesc) (relations : Array LiveRelation) : Array LiveRelation :=
+  relations.filter fun actual => db.relations.any fun expected => expected.key == actual.key
+
+def program (db : DatabaseDesc) (connection : Pg.Connection) (serverMajor : Nat) :
+    Execution.Program (Command connection) (Outcome connection) (Except Error (ResolvedCatalog db)) :=
+  .call .types fun
+    | .error error => .done (.error error)
+    | .ok types => .call .relations fun
+      | .error error => .done (.error error)
+      | .ok relations => .call (.indexes (relevantRelations db relations) types) fun
+        | .error error => .done (.error error)
+        | .ok indexes => .call (.constraints serverMajor (relevantRelations db relations) types indexes) fun
+          | .error error => .done (.error error)
+          | .ok constraints => .call (.views (metadataSchemas db)) fun
+            | .error error => .done (.error error)
+            | .ok views => .call (.routines (metadataSchemas db) types) fun
+              | .error error => .done (.error error)
+              | .ok routines => .call .extensions fun
+                | .error error => .done (.error error)
+                | .ok extensions => .call (.ownership types) fun
+                  | .error error => .done (.error error)
+                  | .ok ownership => .done ((compare db types relations indexes constraints views routines extensions ownership).map Subtype.val)
+
+/-- Successful attachment observes every metadata family on the same connection
+in dependency order and establishes all semantic fields and physical mappings. -/
+theorem success_trace {db : DatabaseDesc} {connection : Pg.Connection} {serverMajor : Nat}
+    {trace : List (Execution.Event (Command connection) (Outcome connection))}
+    {catalog : ResolvedCatalog db}
+    (executed : Execution.Executes (program db connection serverMajor) trace (.ok catalog)) :
+    ∃ types relations indexes constraints views routines extensions ownership,
+      trace = [⟨.types, .ok types⟩, ⟨.relations, .ok relations⟩,
+        ⟨.indexes (relevantRelations db relations) types, .ok indexes⟩,
+        ⟨.constraints serverMajor (relevantRelations db relations) types indexes, .ok constraints⟩,
+        ⟨.views (metadataSchemas db), .ok views⟩,
+        ⟨.routines (metadataSchemas db) types, .ok routines⟩,
+        ⟨.extensions, .ok extensions⟩, ⟨.ownership types, .ok ownership⟩] ∧
+      CatalogContract.Agrees db (observation types relations indexes constraints views routines extensions ownership) catalog := by
+  cases executed with
+  | call executed =>
+    rename_i outcome
+    cases outcome with
+    | error error => cases executed
+    | ok types =>
+      cases executed with
+      | call executed =>
+        rename_i outcome
+        cases outcome with
+        | error error => cases executed
+        | ok relations =>
+          cases executed with
+          | call executed =>
+            rename_i outcome
+            cases outcome with
+            | error error => cases executed
+            | ok indexes =>
+              cases executed with
+              | call executed =>
+                rename_i outcome
+                cases outcome with
+                | error error => cases executed
+                | ok constraints =>
+                  cases executed with
+                  | call executed =>
+                    rename_i outcome
+                    cases outcome with
+                    | error error => cases executed
+                    | ok views =>
+                      cases executed with
+                      | call executed =>
+                        rename_i outcome
+                        cases outcome with
+                        | error error => cases executed
+                        | ok routines =>
+                          cases executed with
+                          | call executed =>
+                            rename_i outcome
+                            cases outcome with
+                            | error error => cases executed
+                            | ok extensions =>
+                              cases executed with
+                              | call executed =>
+                                rename_i outcome
+                                cases outcome with
+                                | error error => cases executed
+                                | ok ownership =>
+                                  obtain ⟨rfl, result⟩ := Execution.executes_done_iff.mp executed
+                                  cases comparison : compare db types relations indexes constraints views routines extensions ownership with
+                                  | error error => simp [comparison, Except.map] at result
+                                  | ok checked =>
+                                    simp only [comparison, Except.map, Except.ok.injEq] at result
+                                    refine ⟨types, relations, indexes, constraints, views, routines, extensions, ownership, rfl, ?_⟩
+                                    rw [result]; exact checked.property
+
+private def invoke (connection : Pg.Connection) :
+    (command : Command connection) → Async (Outcome connection command)
+  | .types => loadTypes connection
+  | .relations => loadRelations connection
+  | .indexes relations types => loadRelationalIndexes connection relations types
+  | .constraints major relations types indexes => loadRelationalConstraints connection major relations types indexes
+  | .views schemas => loadViews connection schemas
+  | .routines schemas types => loadRoutines connection schemas types
+  | .extensions => loadExtensions connection
+  | .ownership types => loadExtensionTypeOwnership connection types
+
+structure Receipt (db : DatabaseDesc) (connection : Pg.Connection) (serverMajor : Nat) where
+  private mk ::
+  catalog : ResolvedCatalog db
+  accepted : ∃ trace, Execution.Executes (program db connection serverMajor) trace (.ok catalog)
+
+def run (db : DatabaseDesc) (connection : Pg.Connection) (serverMajor : Nat) :
+    Async (Except Error (Receipt db connection serverMajor)) :=
+  (program db connection serverMajor).interpretWith (invoke connection) fun result evidence =>
+    match result with
+    | .error error => .error error
+    | .ok catalog => .ok ⟨catalog, evidence⟩
+
+end Attachment
+
+namespace AttachFlow
+
+inductive Command (db : DatabaseDesc) (connection : Pg.Connection) where
+  | session
+  | catalog (session : Session.Receipt db connection)
+
+@[expose] def Outcome (db : DatabaseDesc) (connection : Pg.Connection) :
+    Command db connection → Type
+  | .session => Except Error (Session.Receipt db connection)
+  | .catalog session => Except Error (Attachment.Receipt db connection session.serverMajor)
+
+def program (db : DatabaseDesc) (connection : Pg.Connection) :
+    Execution.Program (Command db connection) (Outcome db connection) (Except Error (ResolvedCatalog db)) :=
+  .call .session fun
+    | .error error => .done (.error error)
+    | .ok session => .call (.catalog session) fun
+      | .error error => .done (.error error)
+      | .ok catalog => .done (.ok catalog.catalog)
+
+theorem success_trace {db : DatabaseDesc} {connection : Pg.Connection}
+    {trace : List (Execution.Event (Command db connection) (Outcome db connection))}
+    {catalog : ResolvedCatalog db}
+    (executed : Execution.Executes (program db connection) trace (.ok catalog)) :
+    ∃ (session : Session.Receipt db connection)
+      (receipt : Attachment.Receipt db connection session.serverMajor),
+      trace = [⟨.session, .ok session⟩, ⟨.catalog session, .ok receipt⟩] ∧ catalog = receipt.catalog := by
+  cases executed with
+  | call executed =>
+    rename_i outcome
+    cases outcome with
+    | error error => cases executed
+    | ok session =>
+      cases executed with
+      | call executed =>
+        rename_i outcome
+        cases outcome with
+        | error error => cases executed
+        | ok receipt => cases executed; exact ⟨session, receipt, rfl, rfl⟩
+
+structure Receipt (db : DatabaseDesc) (connection : Pg.Connection) where
+  private mk ::
+  catalog : ResolvedCatalog db
+  accepted : ∃ trace, Execution.Executes (program db connection) trace (.ok catalog)
+
+private def invoke (db : DatabaseDesc) (connection : Pg.Connection) :
+    (command : Command db connection) → Async (Outcome db connection command)
+  | .session => Session.run db connection
+  | .catalog session => Attachment.run db connection session.serverMajor
+
+def run (db : DatabaseDesc) (connection : Pg.Connection) : Async (Except Error (Receipt db connection)) :=
+  (program db connection).interpretWith (invoke db connection) fun result evidence =>
+    match result with
+    | .error error => .error error
+    | .ok catalog => .ok ⟨catalog, evidence⟩
+
+end AttachFlow
+
 /-! ## Prepared statement cache
 
 The cache publishes exactly one first-use owner per query key.  Other callers
@@ -1840,24 +2090,30 @@ namespace Internal
 /-- Runtime-internal cache state. Its name remains visible only because
 module-mode `CheckedConnection` must expose the types of its private
 representation fields. Applications must not construct or inspect it. -/
-inductive PreparedEntryState (db : DatabaseDesc) where
-  | pending (completion : IO.Promise (Except Error (PreparedQueryPlan db)))
-  | ready (plan : PreparedQueryPlan db)
+inductive CacheEntryState (α : Type) where
+  | pending (completion : IO.Promise (Except Error α))
+  | ready (plan : α)
   /-- Descriptor drift is sticky: PostgreSQL has already installed the named
   statement, so retrying the same name would itself be a protocol error. -/
   | drifted (error : Error)
 
-structure PreparedEntry (db : DatabaseDesc) where
+structure CacheEntry (α : Type) where
   key : String
-  state : PreparedEntryState db
+  state : CacheEntryState α
 
-abbrev PreparedCache (db : DatabaseDesc) := Std.Mutex (Array (PreparedEntry db))
+abbrev Cache (α : Type) := Std.Mutex (Array (CacheEntry α))
 
-inductive PrepareDecision (db : DatabaseDesc) where
-  | ready (plan : PreparedQueryPlan db)
+abbrev PreparedEntryState (db : DatabaseDesc) := CacheEntryState (PreparedQueryPlan db)
+abbrev PreparedEntry (db : DatabaseDesc) := CacheEntry (PreparedQueryPlan db)
+abbrev PreparedCache (db : DatabaseDesc) := Cache (PreparedQueryPlan db)
+
+inductive CacheDecision (α : Type) where
+  | ready (plan : α)
   | failed (error : Error)
   | owner
-  | wait (completion : IO.Promise (Except Error (PreparedQueryPlan db)))
+  | wait (completion : IO.Promise (Except Error α))
+
+abbrev PrepareDecision (db : DatabaseDesc) := CacheDecision (PreparedQueryPlan db)
 
 /-- A failed Parse/Describe request has not verified descriptor drift. Preserve
 the underlying PostgreSQL error so transient failures remain retryable. -/
@@ -1878,7 +2134,8 @@ structure CheckedConnection (db : DatabaseDesc) where
   private mk ::
   private rawValue : Pg.Connection
   private catalogValue : ResolvedCatalog db
-  private preparedValue : Internal.PreparedCache db
+  private preparedValue : Internal.Cache (Preparation.Receipt rawValue catalogValue)
+  private attachedValue : ∃ trace, Execution.Executes (AttachFlow.program db rawValue) trace (.ok catalogValue)
 
 /--
 Access the underlying connection for transaction and lifecycle integration.
@@ -1895,6 +2152,12 @@ def CheckedConnection.raw (conn : CheckedConnection db) : Pg.Connection :=
 def CheckedConnection.catalog (conn : CheckedConnection db) : ResolvedCatalog db :=
   conn.catalogValue
 
+/-- Every managed capability carries actual successful session-then-catalog
+execution on its exact raw connection. Subsequent raw mutation is not covered. -/
+theorem CheckedConnection.attached (conn : CheckedConnection db) :
+    ∃ trace, Execution.Executes (AttachFlow.program db conn.raw) trace (.ok conn.catalog) :=
+  conn.attachedValue
+
 namespace Internal
 
 /-- Runtime-only observation of a completed cached preparation. -/
@@ -1905,13 +2168,12 @@ def lookupPrepared (conn : CheckedConnection db) (key : String) :
     pure <| entries.findSome? fun entry =>
       if entry.key != key then none
       else match entry.state with
-        | .ready plan => some plan.statement
+        | .ready receipt => some receipt.plan.statement
         | .pending _ | .drifted _ => none
 
 /-- Cache-level form used by the checked connection wrapper and focused tests.
 A fresh physical connection owns a fresh value of this cache. -/
-def beginPrepareCache (cache : PreparedCache db) (key : String) :
-    IO (PrepareDecision db) :=
+def beginPrepareCache (cache : Cache α) (key : String) : IO (CacheDecision α) :=
   cache.atomically do
     let entries ← get
     match entries.find? (fun entry => entry.key == key) with
@@ -1926,14 +2188,14 @@ def beginPrepareCache (cache : PreparedCache db) (key : String) :
 /-- Claim preparation ownership, reuse a completed plan, or wait for the
 caller that already owns this key. -/
 def beginPrepare (conn : CheckedConnection db) (key : String) :
-    IO (PrepareDecision db) :=
+    IO (CacheDecision (Preparation.Receipt conn.raw conn.catalog)) :=
   beginPrepareCache conn.preparedValue key
 
 /-- Publish the owner's result.  Descriptor drift stays sticky because the
 named statement already exists; pre-Parse/transient failures are evicted so a
 later call may retry.  Every result wakes current waiters. -/
-def completePrepareCache (cache : PreparedCache db) (key : String)
-    (result : Except Error (PreparedQueryPlan db)) (stickyFailure : Bool := false) :
+def completePrepareCache (cache : Cache α) (key : String)
+    (result : Except Error α) (stickyFailure : Bool := false) :
     IO Unit := do
   let completion? ← cache.atomically do
     let entries ← get
@@ -1959,13 +2221,14 @@ def completePrepareCache (cache : PreparedCache db) (key : String)
 
 /-- Publish a checked connection's preparation result. -/
 def completePrepare (conn : CheckedConnection db) (key : String)
-    (result : Except Error (PreparedQueryPlan db)) (stickyFailure : Bool := false) :
+    (result : Except Error (Preparation.Receipt conn.raw conn.catalog))
+    (stickyFailure : Bool := false) :
     IO Unit :=
   completePrepareCache conn.preparedValue key result stickyFailure
 
 /-- Promote a ready plan to sticky drift after PostgreSQL execution or the
 portal RowDescription proves that the cached descriptor contract changed. -/
-def markPreparedCacheDrift (cache : PreparedCache db) (key : String)
+def markPreparedCacheDrift (cache : Cache α) (key : String)
     (error : Error) : IO Unit :=
   if !isVerifiedDescriptorDrift error then pure () else
     cache.atomically do
@@ -1991,64 +2254,9 @@ relation, column, relational constraint/index, view, routine, and required
 extension before constructing a checked capability. -/
 def attach (db : DatabaseDesc) (conn : Pg.Connection) :
     Async (Except Error (CheckedConnection db)) := do
-  let serverMajor ← match ← validateServerMajor db conn with
-  | .error error => return .error error
-  | .ok value => pure value
-  match ← installSession db conn with
-  | .error error => return .error error
-  | .ok () => pure ()
-  let liveTypes ← match ← loadTypes conn with
-    | .error error => return .error error
-    | .ok values => pure values
-  let liveRelations ← match ← loadRelations conn with
-    | .error error => return .error error
-    | .ok values => pure values
-  let relationalRelations := liveRelations.filter fun actual =>
-    db.relations.any (fun expected => expected.key == actual.key)
-  let liveIndexes ← match ← loadRelationalIndexes conn relationalRelations liveTypes with
-    | .error error => return .error error
-    | .ok values => pure values
-  let liveConstraints ← match ← loadRelationalConstraints conn serverMajor
-      relationalRelations liveTypes liveIndexes with
-    | .error error => return .error error
-    | .ok values => pure values
-  let schemas := metadataSchemas db
-  let liveViews ← match ← loadViews conn schemas with
-    | .error error => return .error error
-    | .ok values => pure values
-  let liveRoutines ← match ← loadRoutines conn schemas liveTypes with
-    | .error error => return .error error
-    | .ok values => pure values
-  let installedExtensions ← match ← loadExtensions conn with
-    | .error error => return .error error
-    | .ok values => pure values
-  let extensionTypeOwnership ← match ← loadExtensionTypeOwnership conn liveTypes with
-    | .error error => return .error error
-    | .ok values => pure values
-  let resolvedTypes ← match checkTypes db liveTypes with
-    | .error error => return .error error
-    | .ok values => pure values
-  let resolvedRelations ← match checkRelations db liveRelations with
-    | .error error => return .error error
-    | .ok values => pure values
-  match validateViewMetadata db.views liveViews with
-  | .error error => return .error error
-  | .ok () => pure ()
-  match validateRoutineMetadata db.routines liveRoutines with
-  | .error error => return .error error
-  | .ok () => pure ()
-  match validateIndexMetadata db.indexes (liveIndexes.map (fun value => value.ir)) with
-  | .error error => return .error error
-  | .ok () => pure ()
-  match validateConstraintMetadata db.constraints liveConstraints with
-  | .error error => return .error error
-  | .ok () => pure ()
-  match validateExtensionMetadata db installedExtensions extensionTypeOwnership with
-  | .error error => return .error error
-  | .ok () => pure ()
-  let catalog ← match ResolvedCatalog.create db resolvedTypes resolvedRelations with
-    | .error error => return .error error
-    | .ok value => pure value
-  pure (.ok (.mk conn catalog (← Std.Mutex.new #[])))
+  match ← AttachFlow.run db conn with
+  | .error error => pure (.error error)
+  | .ok receipt =>
+    pure (.ok (.mk conn receipt.catalog (← Std.Mutex.new #[]) receipt.accepted))
 
 end Pgx.Typed

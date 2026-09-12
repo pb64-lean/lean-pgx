@@ -5,6 +5,29 @@ load("@rules_lean//lean:defs.bzl", "lean_library")
 package(default_visibility = ["//visibility:private"])
 
 lean_library(
+    name = "execution",
+    srcs = ["Execution.lean"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
+    name = "preparation",
+    srcs = ["Preparation.lean"],
+    deps = [":descriptors", ":execution", "@pg_lean//Pg:connection"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
+    name = "prepared_laws",
+    srcs = ["PreparedLaws.lean"],
+    deps = [":descriptors"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
     name = "descriptors",
     srcs = ["Descriptors.lean"],
     deps = [
@@ -33,10 +56,45 @@ lean_library(
 )
 
 lean_library(
+    name = "catalog_contract",
+    srcs = ["CatalogContract.lean"],
+    deps = [":descriptors"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
+    name = "session",
+    srcs = ["Session.lean"],
+    deps = [":descriptors", ":execution", "@pg_lean//Pg:connection"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
+    name = "session_laws",
+    srcs = ["SessionLaws.lean"],
+    deps = [":session"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
+    name = "query_laws",
+    srcs = ["QueryLaws.lean"],
+    deps = [":query", ":prepared_laws", ":session_laws"],
+    strip_module_prefix = "lean",
+    visibility = ["//visibility:public"],
+)
+
+lean_library(
     name = "catalog",
     srcs = ["Catalog.lean"],
     deps = [
         ":descriptors",
+        ":catalog_contract",
+        ":session",
+        ":preparation",
         "@pg_lean//Pg:connection",
     ],
     strip_module_prefix = "lean",

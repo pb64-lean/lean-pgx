@@ -189,6 +189,51 @@ def main : IO Unit := do
   assert! anyValue hasNestedDomain domainCheck.expression
   assert! domainCheck.expression.nullable
 
+  let nondeterministicEmail := { email with collationDeterministic := false }
+  expectCategory .unsupportedFunction <| parseDomainCheck nondeterministicEmail
+    #[status] #[trimmed, nondeterministicEmail]
+    "CHECK (POSITION(('a'::text) IN (VALUE)) > 0)"
+  expectCategory .unsupportedOperator <| parseDomainCheck nondeterministicEmail
+    #[status] #[trimmed, nondeterministicEmail]
+    "CHECK (VALUE = 'a'::text)" deterministic
+  let nondeterministicUsers := { users with columns := users.columns.map fun column =>
+    if column.name == "display_name" then { column with collationDeterministic := false }
+    else column }
+  expectCategory .unsupportedFunction <| parseTableCheck nondeterministicUsers
+    #[status] #[trimmed, email]
+    "CHECK (POSITION(('a'::text) IN (display_name)) > 0)"
+  expectCategory .unsupportedOperator <| parseTableCheck nondeterministicUsers
+    #[status] #[trimmed, email]
+    "CHECK (display_name <> 'a'::text)" deterministic
+  -- Non-collated length remains available on the same PostgreSQL column.
+  assert! (parseTableCheck nondeterministicUsers #[status] #[trimmed, email]
+    "CHECK (char_length(display_name) > 0)").isOk
+
+  let cCollation : CollationKey := { schema := "pg_catalog", name := "C" }
+  let posixCollation : CollationKey := { schema := "pg_catalog", name := "POSIX" }
+  let collated : RelationIR := {
+    key := { schema := "app", name := "collated" }, kind := .table
+    columns := #[
+      { name := "a", ordinal := 1, ty := base "text", nullable := false,
+        collation := some cCollation },
+      { name := "b", ordinal := 2, ty := base "text", nullable := false,
+        collation := some posixCollation }]
+  }
+  expectCategory .unsupportedFunction <| parseTableCheck collated #[] #[]
+    "CHECK (POSITION(a IN b) > 0)"
+  expectCategory .unsupportedOperator <| parseTableCheck collated #[] #[]
+    "CHECK (a = b)" deterministic
+  let compatible := { collated with columns := collated.columns.map fun column =>
+    { column with collation := some cCollation } }
+  assert! (parseTableCheckForEmission compatible #[] #[]
+    "CHECK (POSITION(a IN b) > 0)").isOk
+  let cDomain : DomainIR := {
+    key := { schema := "app", name := "text_c", kind := .domain }
+    base := base "text", notNull := false, collation := some cCollation
+  }
+  assert! (parseTableCheckForEmission collated #[] #[cDomain]
+    "CHECK (POSITION(a IN (b::app.text_c)) > 0)").isOk
+
   let lengthCheck ← match parseTableCheck users #[status] #[trimmed, email]
       "CHECK ((pg_catalog.char_length((display_name)::text) <= 64))" with
     | .ok parsed => pure parsed

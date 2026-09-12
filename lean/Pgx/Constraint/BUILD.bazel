@@ -1,8 +1,106 @@
 """Typed local PostgreSQL constraint IR."""
 
-load("@rules_lean//lean:defs.bzl", "lean_library")
+load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
+load("//:assurance.bzl", "PGX_ALLOWED_AXIOMS")
+load(":assurance_types.bzl", "SOURCE_PRINCIPAL_TYPES")
+load(":typmod_assurance_types.bzl", "TYPMOD_PRINCIPAL_TYPES")
 
 package(default_visibility = ["//visibility:private"])
+
+lean_library(
+    name = "source_syntax",
+    srcs = ["SourceSyntax.lean"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
+    name = "source_meaning",
+    srcs = ["SourceMeaning.lean"],
+    deps = [":source_syntax", "//lean/Pgx:ir"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
+    name = "source_evaluation",
+    srcs = ["SourceEvaluation.lean"],
+    deps = [":source_meaning", ":semantics"],
+    strip_module_prefix = "lean",
+    visibility = ["//visibility:public"],
+)
+
+lean_library(
+    name = "typmod_laws",
+    srcs = ["TypmodLaws.lean"],
+    deps = [":semantics"],
+    strip_module_prefix = "lean",
+    visibility = ["//visibility:public"],
+)
+
+lean_assurance_test(
+    name = "typmod_assurance",
+    allowed_axioms = PGX_ALLOWED_AXIOMS,
+    module_prefixes = ["Pgx"],
+    unaudited_module_prefixes = ["Pg", "TLS13", "Tls", "HaclStar"],
+    policy_mode = "exact",
+    principal_theorems = TYPMOD_PRINCIPAL_TYPES.keys(),
+    principal_theorem_types = TYPMOD_PRINCIPAL_TYPES,
+    expected_unsafe_constants = [],
+    expected_partial_definitions = [],
+    expected_opaque_constants = [],
+    expected_implemented_by = {},
+    expected_extern_declarations = {},
+    expected_native_targets = [
+        "@tls13-lean++_repo_rules+hacl//:hacl",
+        "@tls13-lean+//HaclStar:hacl_shim",
+        "@tls13-lean+//HaclStar:lean_runtime_headers",
+    ],
+    deps = [":typmod_laws"],
+)
+
+# Includes the real parser's certificate gate as well as the independent
+# recognizer, denotation and emitted-evaluator composition constructors.
+lean_assurance_test(
+    name = "source_assurance",
+    allowed_axioms = PGX_ALLOWED_AXIOMS,
+    module_prefixes = ["Pgx"],
+    unaudited_module_prefixes = ["Pg", "TLS13", "Tls", "HaclStar"],
+    policy_mode = "exact",
+    principal_theorems = SOURCE_PRINCIPAL_TYPES.keys(),
+    principal_theorem_types = SOURCE_PRINCIPAL_TYPES,
+    expected_unsafe_constants = [],
+    expected_partial_definitions = [
+        "Pgx.Constraint.SourceSyntax.instBEqExpr.beq",
+        "Pgx.Constraint.SourceSyntax.instReprExpr.repr",
+        "Pgx.IR.Pgx.truthExprAtom",
+        "Pgx.IR.Pgx.valueExprAtom",
+        "Pgx.Codegen.ConstraintParser.parsePostfix",
+        "Pgx.Codegen.ConstraintParser.validateTruth",
+        "Pgx.Codegen.ConstraintParser.resolveTruth",
+        "Pgx.Codegen.ConstraintParser.parseAnd",
+        "Pgx.Codegen.ConstraintParser.parseNot",
+        "Pgx.Codegen.ConstraintParser.parseOr",
+        "Pgx.Codegen.ConstraintParser.parseAdditive",
+        "Pgx.Codegen.ConstraintParser.resolveValue",
+        "Pgx.Codegen.ConstraintParser.instReprRawExpr.repr",
+        "Pgx.Codegen.ConstraintParser.instBEqRawExpr.beq",
+        "Pgx.Codegen.ConstraintParser.resolveScalarType",
+        "Pgx.Codegen.ConstraintParser.parseComparison",
+        "Pgx.Codegen.ConstraintParser.parsePrimary",
+        "Pgx.Codegen.ConstraintParser.parseUnary",
+        "Pgx.Codegen.ConstraintParser.validateValue",
+    ],
+    expected_opaque_constants = [],
+    expected_implemented_by = {},
+    expected_extern_declarations = {},
+    expected_native_targets = [
+        "@tls13-lean++_repo_rules+hacl//:hacl",
+        "@tls13-lean+//HaclStar:hacl_shim",
+        "@tls13-lean+//HaclStar:lean_runtime_headers",
+    ],
+    deps = [":source_evaluation", "//lean/Pgx/Codegen:constraint_parser"],
+)
 
 lean_library(
     name = "ir",

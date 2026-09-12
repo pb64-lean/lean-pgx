@@ -451,6 +451,55 @@ private def semanticMetadataTests : IO Unit := do
   assert! extensionTypeOwnershipSql.contains "dep.refobjsubid = 0"
   assert! extensionTypeOwnershipSql.contains "dep.deptype = 'e'"
 
+private def catalogContractTests (catalog : ResolvedCatalog database) : IO Unit := do
+  let observed : CatalogContract.Observation := {
+    types := #[{ descriptor := int4Desc, oid := 23 }, { descriptor := textDesc, oid := 25 }]
+    relations := #[{ descriptor := users, oid := 90001, attnums := #[1, 2] }]
+    constraints := #[]
+    indexes := #[]
+    views := #[]
+    routines := #[]
+    extensions := #[]
+    ownership := #[]
+  }
+  assert! (CatalogContract.certify database observed catalog).isOk
+  assert! isSchemaDrift (CatalogContract.certify database { observed with
+    types := #[{ descriptor := int4Desc, oid := 24 }, { descriptor := textDesc, oid := 25 }]
+  } catalog)
+  assert! isSchemaDrift (CatalogContract.certify database { observed with
+    types := #[{ descriptor := int4Desc, oid := 23, arrayOid := some 1007 },
+      { descriptor := textDesc, oid := 25 }]
+  } catalog)
+  assert! isSchemaDrift (CatalogContract.certify database { observed with
+    types := observed.types.push { descriptor := int4Desc, oid := 23 }
+  } catalog)
+  assert! isSchemaDrift (CatalogContract.certify database { observed with
+    relations := #[{ descriptor := users, oid := 90002, attnums := #[1, 2] }]
+  } catalog)
+  assert! isSchemaDrift (CatalogContract.certify database { observed with
+    relations := #[{ descriptor := users, oid := 90001, attnums := #[2, 1] }]
+  } catalog)
+  assert! isSchemaDrift (CatalogContract.certify database { observed with
+    relations := #[{
+      descriptor := { users with columns := #[emailColumn, idColumn] }
+      oid := 90001, attnums := #[2, 1] }]
+  } catalog)
+  let defaultCollation : Pgx.CollationKey := { schema := "pg_catalog", name := "default" }
+  assert! (CatalogContract.certify database { observed with
+    relations := #[{
+      descriptor := { users with columns := #[idColumn, { emailColumn with collation := some defaultCollation }] }
+      oid := 90001, attnums := #[1, 2] }]
+  } catalog).isOk
+  assert! isSchemaDrift (CatalogContract.certify database { observed with
+    relations := #[{
+      descriptor := { users with columns := #[idColumn,
+        { emailColumn with collation := some { schema := "pg_catalog", name := "C" } }] }
+      oid := 90001, attnums := #[1, 2] }]
+  } catalog)
+  assert! !(decide (CatalogContract.Exact Pgx.ViewIR.relation id
+    #[activeUsersView, activeUsersView]
+    #[activeUsersView, { activeUsersView with relation := usersKey }]))
+
 private def relationalMetadataTests : IO Unit := do
   let int4Eq : Pgx.OperatorKey := {
     schema := "pg_catalog"
@@ -590,7 +639,46 @@ private def relationalMetadataTests : IO Unit := do
   assert! !(relationalConstraintColumnSql 17).contains "item.ordinality::text"
   assert! !relationalConstraintOperatorSql.contains "item.ordinality::text"
 
+private def typeObservationTests : IO Unit := do
+  let present : StaticDomainCheckDesc := {
+    name := "present", definition := "CHECK (VALUE IS NOT NULL)", validated := true
+  }
+  let positive : StaticDomainCheckDesc := {
+    name := "positive", definition := "CHECK (VALUE > 0)", validated := true
+  }
+  let expected : StaticTypeDesc := {
+    key := { schema := "app", name := "positive_id", kind := .domain }
+    base := some int4
+    domainChecks := #[present, positive]
+  }
+  let observed : TypeObservation := {
+    descriptor := { expected with domainChecks := #[positive, present] }
+    oid := 80001
+    arrayOid := some 80002
+  }
+  assert! okEq (observed.resolve expected)
+    { expected, oid := 80001, arrayOid := some 80002 }
+  assert! isSchemaDrift
+    ({ observed with descriptor := { expected with domainChecks := #[present] } }.resolve expected)
+  for changed in #[
+      { positive with definition := "CHECK (VALUE >= 0)" },
+      { positive with validated := false },
+      { positive with functionDependency := true },
+      { positive with operatorDependency := true }] do
+    assert! isSchemaDrift
+      ({ observed with descriptor := { expected with domainChecks := #[present, changed] } }.resolve expected)
+  assert! isSchemaDrift
+    ({ observed with descriptor := { expected with collationDeterministic := false } }.resolve expected)
+  assert! ( { observed with descriptor := { expected with
+    domainCollation := some { schema := "pg_catalog", name := "default" } } }.resolve expected).isOk
+  let cExpected := { expected with
+    domainCollation := some { schema := "pg_catalog", name := "C" } }
+  assert! isSchemaDrift
+    ({ observed with descriptor := { cExpected with
+      domainCollation := some { schema := "pg_catalog", name := "POSIX" } } }.resolve cExpected)
+
 def main : IO UInt32 := do
+  typeObservationTests
   preparationFailureTests
   structuredErrorTests
   resolvedCodecTests
@@ -600,6 +688,7 @@ def main : IO UInt32 := do
     | .ok value => pure value
     | .error error => throw (IO.userError (toString error))
   preparedPlanTests catalog
+  catalogContractTests catalog
   assert! (verifyStatement catalog #[param] #[column] statement).isOk
   assert! (verifyResultColumns catalog #[column] #[idResult]).isOk
   assert! (verifyResultColumns catalog #[column] #[idResult] #[0]).isOk

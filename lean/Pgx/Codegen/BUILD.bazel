@@ -24,6 +24,7 @@ lean_library(
     srcs = ["ConstraintParser.lean"],
     deps = [
         "//lean/Pgx/Constraint:ir",
+        "//lean/Pgx/Constraint:source_meaning",
         "//lean/Pgx:ir",
     ],
     strip_module_prefix = "lean",

@@ -1,4 +1,5 @@
 import Pgx.Constraint.IR
+import Pgx.Constraint.SourceMeaning
 import Pgx.IR
 
 /-!
@@ -227,6 +228,42 @@ private def offset : RawExpr → Nat
   | .binary offset _ _ _ | .isNull offset _ _ => offset
 
 end RawExpr
+
+/-- Export the parser's proposed tree without trusting its source positions.
+The independent source recognizer subsequently checks every token and edge. -/
+private def sourceSyntax : Nat → RawExpr → Option SourceSyntax.Expr
+  | 0, _ => none
+  | fuel + 1, expression => do
+    match expression with
+    | .identifier _ parts => pure (.identifier parts.toList)
+    | .string _ value => pure (.string value)
+    | .number _ value => pure (.number value)
+    | .null _ => pure .null
+    | .boolean _ value => pure (.boolean value)
+    | .call _ name arguments =>
+        pure (.call name.toList (← arguments.toList.mapM (sourceSyntax fuel)))
+    | .cast _ value target => pure (.cast (← sourceSyntax fuel value)
+        { parts := target.parts.toList, modifiers := target.modifiers.toList })
+    | .unary _ operator value =>
+        let operator := match operator with
+          | .plus => SourceSyntax.Unary.plus
+          | .minus => .minus
+          | .not => .not
+        pure (.unary operator (← sourceSyntax fuel value))
+    | .binary _ operator left right =>
+        let operator := match operator with
+          | .add => SourceSyntax.Binary.add
+          | .sub => .sub
+          | .eq => .eq
+          | .ne => .ne
+          | .lt => .lt
+          | .le => .le
+          | .gt => .gt
+          | .ge => .ge
+          | .and => .and
+          | .or => .or
+        pure (.binary operator (← sourceSyntax fuel left) (← sourceSyntax fuel right))
+    | .isNull _ negated value => pure (.isNull negated (← sourceSyntax fuel value))
 
 private structure ParserState where
   tokens : Array Token
@@ -760,6 +797,45 @@ private def compatibleLiteralType (expected : ScalarType) (predicate : ScalarTyp
     (fallback : ScalarType) : ScalarType :=
   if predicate expected then expected else fallback
 
+/-- POSITION's bytewise semantics require deterministic input collations.
+Catalog producers populate the column/domain bits; casts and string functions
+must retain the restriction of their inputs. -/
+private structure TextCollation where
+  key : Option Pgx.CollationKey := none
+  deterministic : Bool := true
+
+private def domainTextCollation (scope : Scope) (ty : ScalarType) : TextCollation :=
+  match ty.domains[0]? with
+  | none => {}
+  | some key => match scope.domains.find? (·.key == key) with
+    | some domain => ⟨domain.collation, domain.collationDeterministic⟩
+    | none => ⟨none, false⟩
+
+private def textCollation (scope : Scope) : ValueExpr → TextCollation
+  | .column name _ _ =>
+      match scope.columns.find? (fun column => column.name == name) with
+      | some column => ⟨column.collation, column.collationDeterministic⟩
+      | none => ⟨none, false⟩
+  | .domainValue ty _ => domainTextCollation scope ty
+  | .literal _ _ => {}
+  | .cast _ value target =>
+      if target.domains.isEmpty then textCollation scope value
+      else domainTextCollation scope target
+  | .btrim value _ => textCollation scope value
+  | .neg .. | .charLength .. | .add .. | .sub .. | .position .. => {}
+
+private def deterministicTextInputs (scope : Scope) (value : ValueExpr) : Bool :=
+  (textCollation scope value).deterministic
+
+private def implicitCollationKey : Option Pgx.CollationKey → Option Pgx.CollationKey
+  | some { schema := "pg_catalog", name := "default" } => none
+  | other => other
+
+private def compatibleTextInputs (scope : Scope) (left right : ValueExpr) : Bool :=
+  let left := implicitCollationKey (textCollation scope left).key
+  let right := implicitCollationKey (textCollation scope right).key
+  left.isNone || right.isNone || left == right
+
 private partial def resolveValue (scope : Scope) (raw : RawExpr)
     (expected : Option ScalarType := none) : Except Diagnostic ValueExpr := do
   match raw with
@@ -875,6 +951,12 @@ private partial def resolveValue (scope : Scope) (raw : RawExpr)
         let string ← resolveValue scope stringArg (some textType)
         unless substring.type.isText && string.type.isText do
           throw (diagnostic .typeMismatch offset "POSITION operands must be text values")
+        unless deterministicTextInputs scope substring && deterministicTextInputs scope string do
+          throw (diagnostic .unsupportedFunction offset
+            "POSITION requires deterministic input collations")
+        unless compatibleTextInputs scope substring string do
+          throw (diagnostic .unsupportedFunction offset
+            "POSITION has conflicting implicit input collations; use a common column/domain collation")
         pure (.position substring string int4Type)
       else
         throw (diagnostic .unsupportedFunction offset
@@ -933,9 +1015,13 @@ private partial def resolveComparison (scope : Scope) (offset : Nat)
   if common.isText && op != .eq && op != .ne then
     throw (diagnostic .unsupportedOperator offset
       "text ordering is collation-sensitive and is not modeled")
-  if common.isText && !scope.deterministicTextEquality then
+  if common.isText && (!scope.deterministicTextEquality ||
+      !deterministicTextInputs scope left || !deterministicTextInputs scope right) then
     throw (diagnostic .unsupportedOperator offset
       "text equality requires catalog proof of deterministic bytewise comparison")
+  if common.isText && !compatibleTextInputs scope left right then
+    throw (diagnostic .unsupportedOperator offset
+      "text equality has conflicting implicit input collations")
   if (common.base matches .boolean) && op != .eq && op != .ne then
     throw (diagnostic .unsupportedOperator offset
       "Boolean ordering is outside the local constraint subset")
@@ -1055,6 +1141,10 @@ private partial def validateValue (scope : Scope) : ValueExpr → Except Diagnos
       validateScalar scope result
       unless substring.type.isText && string.type.isText && result == int4Type do
         invariantFailure "POSITION has incompatible operand or result annotations"
+      unless deterministicTextInputs scope substring && deterministicTextInputs scope string do
+        invariantFailure "POSITION lacks deterministic input collations"
+      unless compatibleTextInputs scope substring string do
+        invariantFailure "POSITION has conflicting implicit input collations"
 
 private partial def validateTruth (scope : Scope) : TruthExpr → Except Diagnostic Unit
   | .constant _ => pure ()
@@ -1069,7 +1159,8 @@ private partial def validateTruth (scope : Scope) : TruthExpr → Except Diagnos
         invariantFailure "comparison operands do not have a common type"
       match left.type.base with
       | .text =>
-          unless (op == .eq || op == .ne) && scope.deterministicTextEquality do
+          unless (op == .eq || op == .ne) && scope.deterministicTextEquality &&
+              deterministicTextInputs scope left && deterministicTextInputs scope right do
             invariantFailure "text comparison lacks deterministic equality semantics"
       | .enumeration _ | .boolean =>
           unless op == .eq || op == .ne do
@@ -1081,17 +1172,34 @@ private partial def validateTruth (scope : Scope) : TruthExpr → Except Diagnos
       validateTruth scope right
   | .not value => validateTruth scope value
 
+/-- A successful production parse includes recognition against the independent
+source grammar. Type elaboration is checked separately from this certificate. -/
+structure ParsedSource (source : String) where
+  parsed : Parsed
+  originalSource : parsed.source = source
+  sourceTree : SourceSyntax.Expr
+  certificate : SourceSyntax.Certificate source sourceTree parsed.validated
+
 private def parseInScope (scope : Scope) (source : String) :
-    Except Diagnostic Parsed := do
+    Except Diagnostic (ParsedSource source) := do
   let (raw, validated) ← parseRaw source
+  let some sourceTree := sourceSyntax (source.length + 1) raw
+    | throw (diagnostic .syntax 0 "constraint source tree exceeds its source bound")
+  let some certificate := SourceSyntax.certify source sourceTree validated
+    | throw (diagnostic .syntax 0 "constraint source does not match the checked SQL grammar")
   let expression ← resolveTruth scope raw
   validateTruth scope expression
-  pure { source, expression, validated }
+  pure {
+    parsed := { source, expression, validated }
+    originalSource := rfl
+    sourceTree
+    certificate
+  }
 
 /-- Parse and typecheck a relation-local `CHECK` definition. -/
-def parseTableCheck (relation : Pgx.RelationIR) (enums : Array Pgx.EnumIR)
+def parseTableCheckCertified (relation : Pgx.RelationIR) (enums : Array Pgx.EnumIR)
     (domains : Array Pgx.DomainIR) (source : String) (options : Options := {}) :
-    Except Diagnostic Parsed :=
+    Except Diagnostic (ParsedSource source) :=
   parseInScope {
     columns := relation.columns
     relation := some relation.key
@@ -1102,14 +1210,97 @@ def parseTableCheck (relation : Pgx.RelationIR) (enums : Array Pgx.EnumIR)
 
 /-- Parse and typecheck a domain `CHECK` definition.  `VALUE` is bound to the
 domain, and nested domain metadata is resolved recursively. -/
-def parseDomainCheck (domain : Pgx.DomainIR) (enums : Array Pgx.EnumIR)
+def parseDomainCheckCertified (domain : Pgx.DomainIR) (enums : Array Pgx.EnumIR)
     (domains : Array Pgx.DomainIR) (source : String) (options : Options := {}) :
-    Except Diagnostic Parsed :=
+    Except Diagnostic (ParsedSource source) :=
   parseInScope {
     domainValue := some { key := domain.key }
     enums
     domains
     deterministicTextEquality := options.deterministicTextEquality
   } source
+
+/-- Parse the public IR, projecting the checked source certificate. -/
+def parseTableCheck (relation : Pgx.RelationIR) (enums : Array Pgx.EnumIR)
+    (domains : Array Pgx.DomainIR) (source : String) (options : Options := {}) :
+    Except Diagnostic Parsed :=
+  (parseTableCheckCertified relation enums domains source options).map (·.parsed)
+
+/-- Parse a domain CHECK, projecting the checked source certificate. -/
+def parseDomainCheck (domain : Pgx.DomainIR) (enums : Array Pgx.EnumIR)
+    (domains : Array Pgx.DomainIR) (source : String) (options : Options := {}) :
+    Except Diagnostic Parsed :=
+  (parseDomainCheckCertified domain enums domains source options).map (·.parsed)
+
+theorem parseTableCheck_source (relation : Pgx.RelationIR) (enums : Array Pgx.EnumIR)
+    (domains : Array Pgx.DomainIR) (source : String) (options : Options)
+    (parsed : Parsed)
+    (success : parseTableCheck relation enums domains source options = .ok parsed) :
+    parsed.source = source ∧ ∃ sourceTree,
+      SourceSyntax.recognizes source sourceTree parsed.validated = true := by
+  unfold parseTableCheck at success
+  cases outcome : parseTableCheckCertified relation enums domains source options with
+  | error error => simp [outcome, Except.map] at success
+  | ok checked =>
+      simp [outcome, Except.map] at success
+      subst parsed
+      exact ⟨checked.originalSource, checked.sourceTree, checked.certificate.recognized⟩
+
+theorem parseDomainCheck_source (domain : Pgx.DomainIR) (enums : Array Pgx.EnumIR)
+    (domains : Array Pgx.DomainIR) (source : String) (options : Options)
+    (parsed : Parsed)
+    (success : parseDomainCheck domain enums domains source options = .ok parsed) :
+    parsed.source = source ∧ ∃ sourceTree,
+      SourceSyntax.recognizes source sourceTree parsed.validated = true := by
+  unfold parseDomainCheck at success
+  cases outcome : parseDomainCheckCertified domain enums domains source options with
+  | error error => simp [outcome, Except.map] at success
+  | ok checked =>
+      simp [outcome, Except.map] at success
+      subst parsed
+      exact ⟨checked.originalSource, checked.sourceTree, checked.certificate.recognized⟩
+
+/-- A source certificate together with independent source-to-IR agreement for
+the executable emission fragment. Parsing alone also permits some IR that the
+emitter rejects; this admission point deliberately remains separate. -/
+structure EmissionSource (context : SourceMeaning.Context) (source : String) where
+  checked : ParsedSource source
+  translation : SourceMeaning.Translation context source checked.parsed.validated
+    checked.parsed.expression
+
+/-- Every admitted emission carries a recognized original source tree and an
+independently elaborated SQL denotation identical to the actual typed IR. -/
+theorem EmissionSource.source_contract (context : SourceMeaning.Context) (source : String)
+    (admitted : EmissionSource context source) :
+    admitted.checked.parsed.source = source ∧
+      ∃ tree meaning,
+        Pgx.Constraint.SourceSyntax.recognizes source tree admitted.checked.parsed.validated = true ∧
+        SourceMeaning.truthMeaning context (source.length + 1) tree = some meaning ∧
+        SourceMeaning.lowerTruth admitted.checked.parsed.expression = some meaning := by
+  exact ⟨admitted.checked.originalSource, admitted.translation.denotation.sourceTree,
+    admitted.translation.denotation.meaning, admitted.translation.denotation.recognized,
+    admitted.translation.denotation.elaborated, admitted.translation.lowered⟩
+
+def ParsedSource.forEmission (context : SourceMeaning.Context) {source : String}
+    (checked : ParsedSource source) : Except Diagnostic (EmissionSource context source) :=
+  match SourceMeaning.certifyTranslation context source checked.parsed.validated
+      checked.sourceTree checked.certificate.recognized checked.parsed.expression with
+  | some translation => .ok ⟨checked, translation⟩
+  | none => .error (diagnostic .unsupportedType 0
+      "constraint does not have a checked source-to-IR translation in the executable SQL fragment")
+
+def parseTableCheckForEmission (relation : Pgx.RelationIR) (enums : Array Pgx.EnumIR)
+    (domains : Array Pgx.DomainIR) (source : String) (options : Options := {}) :
+    Except Diagnostic (EmissionSource
+      (SourceMeaning.Context.forTable relation enums domains options.deterministicTextEquality) source) := do
+  let checked ← parseTableCheckCertified relation enums domains source options
+  checked.forEmission (.forTable relation enums domains options.deterministicTextEquality)
+
+def parseDomainCheckForEmission (domain : Pgx.DomainIR) (enums : Array Pgx.EnumIR)
+    (domains : Array Pgx.DomainIR) (source : String) (options : Options := {}) :
+    Except Diagnostic (EmissionSource
+      (SourceMeaning.Context.forDomain domain enums domains options.deterministicTextEquality) source) := do
+  let checked ← parseDomainCheckCertified domain enums domains source options
+  checked.forEmission (.forDomain domain enums domains options.deterministicTextEquality)
 
 end Pgx.Codegen.ConstraintParser

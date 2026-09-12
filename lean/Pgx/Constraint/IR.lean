@@ -2,7 +2,7 @@ module
 
 public import Pgx.IR.Core
 
-public section
+@[expose] public section
 
 /-!
 # Typed local PostgreSQL constraint expressions

@@ -22,41 +22,41 @@ namespace Pgx.Constraint
 namespace SqlTruth
 
 /-- Embed a nullable SQL Boolean. -/
-def ofOptionBool : Option Bool → SqlTruth
+@[expose] def ofOptionBool : Option Bool → SqlTruth
   | none => .unknown
   | some Bool.true => .true
   | some Bool.false => .false
 
-def toOptionBool : SqlTruth → Option Bool
+@[expose] def toOptionBool : SqlTruth → Option Bool
   | .true => some Bool.true
   | .false => some Bool.false
   | .unknown => none
 
 /-- SQL `NOT`. -/
-def negate : SqlTruth → SqlTruth
+@[expose] def negate : SqlTruth → SqlTruth
   | .true => .false
   | .false => .true
   | .unknown => .unknown
 
 /-- SQL three-valued `AND`. -/
-def conjunction : SqlTruth → SqlTruth → SqlTruth
+@[expose] def conjunction : SqlTruth → SqlTruth → SqlTruth
   | .false, _ | _, .false => .false
   | .true, right => right
   | left, .true => left
   | .unknown, .unknown => .unknown
 
 /-- SQL three-valued `OR`. -/
-def disjunction : SqlTruth → SqlTruth → SqlTruth
+@[expose] def disjunction : SqlTruth → SqlTruth → SqlTruth
   | .true, _ | _, .true => .true
   | .false, right => right
   | left, .false => left
   | .unknown, .unknown => .unknown
 
-def isNull : Option α → SqlTruth
+@[expose] def isNull : Option α → SqlTruth
   | none => .true
   | some _ => .false
 
-def isNotNull : Option α → SqlTruth
+@[expose] def isNotNull : Option α → SqlTruth
   | none => .false
   | some _ => .true
 
@@ -174,17 +174,17 @@ instance [Ord α] (range : IntegerRange α) (value : Option α) :
   · infer_instance
 
 /-- Canonical three-valued result corresponding to `HoldsValue`. -/
-def truthValue [Ord α] (range : IntegerRange α) (value : α) : SqlTruth :=
+@[expose] def truthValue [Ord α] (range : IntegerRange α) (value : α) : SqlTruth :=
   if range.lowerPasses value && range.upperPasses value then .true else .false
 
 /-- Compatibility evaluator for public generated `Check` programs.  The hot
 generated validator uses `HoldsValue` directly. -/
-def evaluateValue [Ord α] (range : IntegerRange α) (value : α) :
+@[expose] def evaluateValue [Ord α] (range : IntegerRange α) (value : α) :
     Except EvaluationError SqlTruth :=
   .ok (range.truthValue value)
 
 /-- Nullable compatibility evaluator.  `none` remains SQL unknown. -/
-def evaluateNullable [Ord α] (range : IntegerRange α) :
+@[expose] def evaluateNullable [Ord α] (range : IntegerRange α) :
     Option α → Except EvaluationError SqlTruth
   | none => .ok .unknown
   | some value => range.evaluateValue value
@@ -245,13 +245,13 @@ branch or an intermediate arbitrary-precision integer. -/
   value.toUInt64.toUInt32
 
 /-- Lift a unary modeled operation through SQL null. -/
-def liftNullable (operation : α → Except EvaluationError β) :
+@[expose] def liftNullable (operation : α → Except EvaluationError β) :
     Option α → Except EvaluationError (Option β)
   | none => .ok none
   | some value => some <$> operation value
 
 /-- Lift a binary strict modeled operation through SQL null. -/
-def liftNullable₂ (operation : α → β → Except EvaluationError γ) :
+@[expose] def liftNullable₂ (operation : α → β → Except EvaluationError γ) :
     Option α → Option β → Except EvaluationError (Option γ)
   | some left, some right => some <$> operation left right
   | _, _ => .ok none
@@ -259,7 +259,7 @@ def liftNullable₂ (operation : α → β → Except EvaluationError γ) :
 /-- Apply a scalar type-modifier predicate to every element of a nullable
 one-dimensional array.  A null array or null element contributes SQL unknown;
 an invalid non-null element still makes the combined result false. -/
-def evaluateArrayElements
+@[expose] def evaluateArrayElements
     (evaluate : Option α → Except EvaluationError SqlTruth)
     (values : Option (Array (Option α))) : Except EvaluationError SqlTruth := do
   let some values := values
@@ -271,12 +271,12 @@ def evaluateArrayElements
 
 /-- PostgreSQL domains declared `NOT NULL` reject null values even when they
 occur as elements of an array of that domain. -/
-def arrayElementsNotNull (values : Array (Option α)) : SqlTruth :=
+@[expose] def arrayElementsNotNull (values : Array (Option α)) : SqlTruth :=
   if values.any (fun value => value.isNone) then .false else .true
 
 /-- Apply a scalar refinement to every finite bound of a range.  Infinite
 bounds and the distinguished empty range contain no scalar value to check. -/
-def evaluateRangeBounds
+@[expose] def evaluateRangeBounds
     (evaluate : Option α → Except EvaluationError SqlTruth) :
     Pgx.Typed.PgRange α → Except EvaluationError SqlTruth
   | .empty => pure .true
@@ -291,7 +291,7 @@ def evaluateRangeBounds
 
 /-- Apply a scalar refinement to all finite bounds of every range in a
 multirange. -/
-def evaluateMultirangeBounds
+@[expose] def evaluateMultirangeBounds
     (evaluate : Option α → Except EvaluationError SqlTruth)
     (values : Pgx.Typed.PgMultirange α) : Except EvaluationError SqlTruth := do
   let mut result := SqlTruth.true
@@ -299,15 +299,15 @@ def evaluateMultirangeBounds
     result := result.conjunction (← evaluateRangeBounds evaluate value)
   pure result
 
-def equalNullable [BEq α] (left right : Option α) : SqlTruth :=
+@[expose] def equalNullable [BEq α] (left right : Option α) : SqlTruth :=
   match left, right with
   | some left, some right => SqlTruth.ofOptionBool (some (left == right))
   | _, _ => .unknown
 
-def notEqualNullable [BEq α] (left right : Option α) : SqlTruth :=
+@[expose] def notEqualNullable [BEq α] (left right : Option α) : SqlTruth :=
   (equalNullable left right).negate
 
-private def orderingHolds (operator : Comparison) : Ordering → Bool
+@[expose] def orderingHolds (operator : Comparison) : Ordering → Bool
   | .lt => operator == .lt || operator == .le || operator == .ne
   | .eq => operator == .eq || operator == .le || operator == .ge
   | .gt => operator == .gt || operator == .ge || operator == .ne
@@ -315,7 +315,7 @@ private def orderingHolds (operator : Comparison) : Ordering → Bool
 /-- Compare non-collated, totally ordered exact scalar values.  Generators
 must reject SQL orderings whose PostgreSQL semantics are not represented by
 the supplied Lean `Ord` instance. -/
-def compareNullable [Ord α] (operator : Comparison)
+@[expose] def compareNullable [Ord α] (operator : Comparison)
     (left right : Option α) : SqlTruth :=
   match left, right with
   | some left, some right =>
@@ -327,21 +327,21 @@ forms admitted by the constraint parser.  PostgreSQL's one-argument `btrim`
 removes U+0020 space characters, and `POSITION` counts characters from one
 while returning zero when the substring is absent. -/
 
-def charLength (value : String) : Int :=
+@[expose] def charLength (value : String) : Int :=
   Int.ofNat value.length
 
-def btrim (value : String) : String :=
+@[expose] def btrim (value : String) : String :=
   let left := value.toList.dropWhile (fun char => char == ' ')
   let both := left.reverse.dropWhile (fun char => char == ' ') |>.reverse
   String.ofList both
 
-private def positionChars (needle : List Char) : List Char → Nat → Nat
+@[expose] def positionChars (needle : List Char) : List Char → Nat → Nat
   | [], _ => 0
   | haystack@(_ :: rest), index =>
       if needle.isPrefixOf haystack then index
       else positionChars needle rest (index + 1)
 
-def position (needle haystack : String) : Int :=
+@[expose] def position (needle haystack : String) : Int :=
   if needle.isEmpty then 1
   else Int.ofNat (positionChars needle.toList haystack.toList 1)
 
@@ -354,7 +354,7 @@ helper useful at the wire/catalog boundary as well as during emission.
 -/
 
 /-- Decode a raw PostgreSQL `varchar`/`bpchar` type modifier. -/
-def decodeRawCharacterTypmod (typmod : Int32) :
+@[expose] def decodeRawCharacterTypmod (typmod : Int32) :
     Except EvaluationError (Option Nat) :=
   if typmod == -1 then
     .ok none
@@ -367,14 +367,14 @@ def decodeRawCharacterTypmod (typmod : Int32) :
       .ok (some (raw - 4).toNat)
 
 /-- Decode the canonical optional type modifier carried by `Pgx.TypeRef`. -/
-def decodeCharacterTypmod : Option Int32 → Except EvaluationError (Option Nat)
+@[expose] def decodeCharacterTypmod : Option Int32 → Except EvaluationError (Option Nat)
   | none => .ok none
   | some typmod => decodeRawCharacterTypmod typmod
 
 /-- Evaluate the local proposition induced by a decoded character limit.
 Null produces SQL unknown, while an unbounded non-null value always passes.
 `String.length` counts Unicode scalar values rather than UTF-8 bytes. -/
-def characterLengthBound (limit : Option Nat) : Option String → SqlTruth
+@[expose] def characterLengthBound (limit : Option Nat) : Option String → SqlTruth
   | none => .unknown
   | some value =>
       match limit with
@@ -382,7 +382,7 @@ def characterLengthBound (limit : Option Nat) : Option String → SqlTruth
       | some maximum => if value.length ≤ maximum then .true else .false
 
 /-- Decode and evaluate a `varchar`/`bpchar` type-modifier refinement. -/
-def evaluateCharacterTypmod (typmod : Option Int32) (value : Option String) :
+@[expose] def evaluateCharacterTypmod (typmod : Option Int32) (value : Option String) :
     Except EvaluationError SqlTruth := do
   pure (characterLengthBound (← decodeCharacterTypmod typmod) value)
 
@@ -405,7 +405,7 @@ structure NumericTypmod where
   deriving Repr, BEq, Inhabited
 
 /-- Decode PostgreSQL's catalog/wire representation of a numeric typmod. -/
-def decodeRawNumericTypmod (typmod : Int32) :
+@[expose] def decodeRawNumericTypmod (typmod : Int32) :
     Except EvaluationError (Option NumericTypmod) :=
   if typmod == -1 then
     .ok none
@@ -429,24 +429,24 @@ def decodeRawNumericTypmod (typmod : Int32) :
         .ok (some { precision, scale })
 
 /-- Decode the canonical optional type modifier carried by `Pgx.TypeRef`. -/
-def decodeNumericTypmod : Option Int32 →
+@[expose] def decodeNumericTypmod : Option Int32 →
     Except EvaluationError (Option NumericTypmod)
   | none => .ok none
   | some typmod => decodeRawNumericTypmod typmod
 
-private structure DecimalExtents where
+structure DecimalExtents where
   /-- Exponent of the highest nonzero base-ten digit (`ones = 0`). -/
   highest : Int
   /-- Exponent of the lowest nonzero base-ten digit (`tenths = -1`). -/
   lowest : Int
 
-private def highestDigitOffset (digit : Nat) : Int :=
+@[expose] def highestDigitOffset (digit : Nat) : Int :=
   if digit ≥ 1000 then 3
   else if digit ≥ 100 then 2
   else if digit ≥ 10 then 1
   else 0
 
-private def lowestDigitOffset (digit : Nat) : Int :=
+@[expose] def lowestDigitOffset (digit : Nat) : Int :=
   if digit % 10 != 0 then 0
   else if digit % 100 != 0 then 1
   else if digit % 1000 != 0 then 2
@@ -454,7 +454,7 @@ private def lowestDigitOffset (digit : Nat) : Int :=
 
 /-- Locate the nonzero decimal digits without converting through a bounded
 integer or floating-point representation. -/
-private def numericDecimalExtents (groupWeight : Int) :
+@[expose] def numericDecimalExtents (groupWeight : Int) :
     List UInt16 → Except EvaluationError (Option DecimalExtents)
   | [] => .ok none
   | digit :: rest => do
@@ -478,7 +478,7 @@ private def numericDecimalExtents (groupWeight : Int) :
             lowest := min current.lowest following.lowest
           })
 
-private def finiteNumericFits (modifier : NumericTypmod)
+@[expose] def finiteNumericFits (modifier : NumericTypmod)
     (value : Pg.PgNumeric) : Except EvaluationError Bool := do
   let extents ← numericDecimalExtents value.weight value.digits.toList
   match extents with
@@ -496,7 +496,7 @@ private def finiteNumericFits (modifier : NumericTypmod)
 /-- Evaluate a decoded numeric precision/scale bound.  SQL null is unknown.
 For a constrained numeric, PostgreSQL accepts NaN but rejects either infinity;
 the same distinction is made here. -/
-def numericPrecisionScaleBound (modifier : Option NumericTypmod) :
+@[expose] def numericPrecisionScaleBound (modifier : Option NumericTypmod) :
     Option Pg.PgNumeric → Except EvaluationError SqlTruth
   | none => .ok .unknown
   | some value =>
@@ -508,7 +508,7 @@ def numericPrecisionScaleBound (modifier : Option NumericTypmod) :
           pure (if ← finiteNumericFits modifier value then .true else .false)
 
 /-- Decode and evaluate a `numeric(precision, scale)` refinement. -/
-def evaluateNumericTypmod (typmod : Option Int32) (value : Option Pg.PgNumeric) :
+@[expose] def evaluateNumericTypmod (typmod : Option Int32) (value : Option Pg.PgNumeric) :
     Except EvaluationError SqlTruth := do
   numericPrecisionScaleBound (← decodeNumericTypmod typmod) value
 
@@ -529,7 +529,7 @@ its time field is already measured in microseconds.
 -/
 
 /-- Decode the raw modifier shared by `time`, `timestamp`, and `timestamptz`. -/
-def decodeRawTemporalPrecisionTypmod (typmod : Int32) :
+@[expose] def decodeRawTemporalPrecisionTypmod (typmod : Int32) :
     Except EvaluationError (Option Nat) :=
   if typmod == -1 then
     .ok none
@@ -541,7 +541,7 @@ def decodeRawTemporalPrecisionTypmod (typmod : Int32) :
     else
       .ok (some raw.toNat)
 
-def decodeTemporalPrecisionTypmod : Option Int32 →
+@[expose] def decodeTemporalPrecisionTypmod : Option Int32 →
     Except EvaluationError (Option Nat)
   | none => .ok none
   | some typmod => decodeRawTemporalPrecisionTypmod typmod
@@ -549,7 +549,7 @@ def decodeTemporalPrecisionTypmod : Option Int32 →
 /-- Decode the precision component of PostgreSQL's packed interval typmod.
 `0xffff` denotes full/default precision; the upper bits contain its field
 range and do not affect this precision predicate. -/
-def decodeRawIntervalPrecisionTypmod (typmod : Int32) :
+@[expose] def decodeRawIntervalPrecisionTypmod (typmod : Int32) :
     Except EvaluationError (Option Nat) :=
   if typmod == -1 then
     .ok none
@@ -568,18 +568,18 @@ def decodeRawIntervalPrecisionTypmod (typmod : Int32) :
       else
         .ok (some precision.toNat)
 
-def decodeIntervalPrecisionTypmod : Option Int32 →
+@[expose] def decodeIntervalPrecisionTypmod : Option Int32 →
     Except EvaluationError (Option Nat)
   | none => .ok none
   | some typmod => decodeRawIntervalPrecisionTypmod typmod
 
-private def tenPower : Nat → Nat
+@[expose] def tenPower : Nat → Nat
   | 0 => 1
   | exponent + 1 => 10 * tenPower exponent
 
 /-- Check a nanosecond field against PostgreSQL's effective temporal
 precision.  An absent modifier means PostgreSQL's maximum precision of six. -/
-def temporalNanosecondPrecisionBound (precision : Option Nat) :
+@[expose] def temporalNanosecondPrecisionBound (precision : Option Nat) :
     Option Int → SqlTruth
   | none => .unknown
   | some nanoseconds =>
@@ -591,7 +591,7 @@ def temporalNanosecondPrecisionBound (precision : Option Nat) :
         if nanoseconds % quantum = 0 then .true else .false
 
 /-- Check an interval's microsecond field against its fractional precision. -/
-def intervalMicrosecondPrecisionBound (precision : Option Nat) :
+@[expose] def intervalMicrosecondPrecisionBound (precision : Option Nat) :
     Option Int → SqlTruth
   | none => .unknown
   | some microseconds =>
@@ -602,32 +602,70 @@ def intervalMicrosecondPrecisionBound (precision : Option Nat) :
         let quantum := Int.ofNat (tenPower (6 - effective))
         if microseconds % quantum = 0 then .true else .false
 
-def evaluateTemporalPrecisionTypmod (typmod : Option Int32)
+@[expose] def evaluateTemporalPrecisionTypmod (typmod : Option Int32)
     (nanoseconds : Option Int) : Except EvaluationError SqlTruth := do
   pure (temporalNanosecondPrecisionBound
     (← decodeTemporalPrecisionTypmod typmod) nanoseconds)
 
 /-- `time` specialization; `nanoseconds` is the value's nanosecond field. -/
-def evaluateTimeTypmod := evaluateTemporalPrecisionTypmod
+@[expose] def evaluateTimeTypmod := evaluateTemporalPrecisionTypmod
 
 /-- `timestamp` specialization; `nanoseconds` is the value's epoch-relative
 nanosecond field. -/
-def evaluateTimestampTypmod := evaluateTemporalPrecisionTypmod
+@[expose] def evaluateTimestampTypmod := evaluateTemporalPrecisionTypmod
 
 /-- `timestamptz` specialization; `nanoseconds` is the value's UTC
 epoch-relative nanosecond field. -/
-def evaluateTimestamptzTypmod := evaluateTemporalPrecisionTypmod
+@[expose] def evaluateTimestamptzTypmod := evaluateTemporalPrecisionTypmod
 
-def evaluateIntervalPrecisionTypmod (typmod : Option Int32)
+@[expose] def evaluateIntervalPrecisionTypmod (typmod : Option Int32)
     (microseconds : Option Int) : Except EvaluationError SqlTruth := do
   pure (intervalMicrosecondPrecisionBound
     (← decodeIntervalPrecisionTypmod typmod) microseconds)
 
-/-- Apply the interval precision refinement directly to `Pg.PgInterval`. -/
-def evaluatePgIntervalPrecisionTypmod (typmod : Option Int32) :
+/-- Smallest retained field of a PostgreSQL interval modifier. -/
+inductive IntervalField where
+  | year | month | day | hour | minute | second
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- Decode the supported catalog field masks independently of precision. -/
+@[expose] def decodeRawIntervalField (typmod : Int32) : Except EvaluationError IntervalField :=
+  if typmod == -1 then .ok .second
+  else if typmod.toInt < 0 then
+    .error (.invalidValue "interval typmod" "negative field mask")
+  else
+    match typmod.toInt / 65536 with
+    | 4 => .ok .year
+    | 2 | 6 => .ok .month
+    | 8 => .ok .day
+    | 1024 | 1032 => .ok .hour
+    | 2048 | 3072 | 3080 => .ok .minute
+    | 4096 | 6144 | 7168 | 7176 | 32767 => .ok .second
+    | _ => .error (.invalidValue "interval typmod" "unsupported field mask")
+
+@[expose] def decodeIntervalField : Option Int32 → Except EvaluationError IntervalField
+  | none => .ok .second
+  | some typmod => decodeRawIntervalField typmod
+
+/-- Admit only interval triples unchanged by the declared field restriction. -/
+@[expose] def intervalFieldBound (field : IntervalField) (value : Pg.PgInterval) : SqlTruth :=
+  let fits := match field with
+    | .year => value.months % 12 == 0 && value.days == 0 && value.micros == 0
+    | .month => value.days == 0 && value.micros == 0
+    | .day => value.micros == 0
+    | .hour => value.micros % 3600000000 == 0
+    | .minute => value.micros % 60000000 == 0
+    | .second => true
+  if fits then .true else .false
+
+/-- Check both field retention and fractional precision of a finite interval. -/
+@[expose] def evaluatePgIntervalPrecisionTypmod (typmod : Option Int32) :
     Option Pg.PgInterval → Except EvaluationError SqlTruth
   | none => .ok .unknown
-  | some value => evaluateIntervalPrecisionTypmod typmod (some value.micros)
+  | some value => do
+      let field ← decodeIntervalField typmod
+      let precision ← evaluateIntervalPrecisionTypmod typmod (some value.micros)
+      pure ((intervalFieldBound field value).conjunction precision)
 
 /-- One independently named PostgreSQL check over a decoded Lean value. -/
 structure Check (α : Type u) where

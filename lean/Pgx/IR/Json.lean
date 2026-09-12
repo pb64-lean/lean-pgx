@@ -601,7 +601,9 @@ instance : ToJson DomainIR where
     ("notNull", toJson value.notNull),
     ("defaultExpr", toJson value.defaultExpr),
     ("constraints", toJson value.constraints),
-    ("localConstraints", toJson value.localConstraints)
+    ("localConstraints", toJson value.localConstraints),
+    ("collationDeterministic", toJson value.collationDeterministic),
+    ("collation", toJson value.collation)
   ]
 
 instance : FromJson DomainIR where
@@ -613,6 +615,8 @@ instance : FromJson DomainIR where
       defaultExpr := ← optionalField json "defaultExpr" none
       constraints := ← optionalField json "constraints" #[]
       localConstraints := ← optionalField json "localConstraints" #[]
+      collationDeterministic := ← optionalField json "collationDeterministic" true
+      collation := ← optionalField json "collation" none
     }
 
 instance : ToJson RelationKind where
@@ -636,7 +640,8 @@ instance : ToJson RelationColumnIR where
     ("identity", toJson value.identity),
     ("generated", toJson value.generated),
     ("defaultExpr", toJson value.defaultExpr),
-    ("collation", toJson value.collation)
+    ("collation", toJson value.collation),
+    ("collationDeterministic", toJson value.collationDeterministic)
   ]
 
 instance : FromJson RelationColumnIR where
@@ -650,6 +655,7 @@ instance : FromJson RelationColumnIR where
       generated := ← optionalField json "generated" false
       defaultExpr := ← optionalField json "defaultExpr" none
       collation := ← optionalField json "collation" none
+      collationDeterministic := ← optionalField json "collationDeterministic" true
     }
 
 instance : ToJson RelationIR where

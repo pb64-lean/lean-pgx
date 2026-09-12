@@ -102,11 +102,22 @@ end Error
 
 instance : ToString Error := ⟨Error.toMessage⟩
 
+structure StaticDomainCheckDesc where
+  name : String
+  definition : String
+  validated : Bool
+  functionDependency : Bool := false
+  operatorDependency : Bool := false
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 structure StaticTypeDesc where
   key : Pgx.TypeKey
   base : Option Pgx.TypeRef := none
   enumLabels : Array String := #[]
   notNull : Bool := false
+  collationDeterministic : Bool := true
+  domainCollation : Option Pgx.CollationKey := none
+  domainChecks : Array StaticDomainCheckDesc := #[]
   arrayElement : Option Pgx.TypeRef := none
   arrayDelimiter : Option String := none
   compositeFields : Array Pgx.CompositeFieldIR := #[]
@@ -117,13 +128,39 @@ structure StaticTypeDesc where
   rangeCanonical : Option Pgx.RoutineKey := none
   rangeSubtypeDiff : Option Pgx.RoutineKey := none
   multirangeRange : Option Pgx.TypeKey := none
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+def canonicalCollation (collation : Option Pgx.CollationKey) : Option Pgx.CollationKey :=
+  match collation with
+  | some { schema := "pg_catalog", name := "default" } => none
+  | other => other
+
+def StaticTypeDesc.canonical (descriptor : StaticTypeDesc) : StaticTypeDesc :=
+  { descriptor with
+    domainChecks := descriptor.domainChecks.qsort (fun left right => left.name < right.name)
+    domainCollation := canonicalCollation descriptor.domainCollation
+  }
+
+structure TypeObservation where
+  descriptor : StaticTypeDesc
+  oid : UInt32
+  arrayOid : Option UInt32 := none
   deriving Repr, BEq, Inhabited
+
+def TypeObservation.Matches (observed : TypeObservation) (expected : StaticTypeDesc) : Prop :=
+  observed.descriptor.canonical = expected.canonical
+
+instance (observed : TypeObservation) (expected : StaticTypeDesc) :
+    Decidable (observed.Matches expected) := inferInstanceAs
+      (Decidable (observed.descriptor.canonical = expected.canonical))
 
 structure StaticColumnDesc where
   name : String
   ordinal : Nat
   ty : Pgx.TypeRef
   nullable : Bool
+  collationDeterministic : Bool := true
+  collation : Option Pgx.CollationKey := none
   deriving Repr, BEq, Inhabited
 
 structure StaticRelationDesc where
@@ -161,6 +198,35 @@ structure ResolvedType where
   oid : UInt32
   arrayOid : Option UInt32 := none
   deriving Repr, BEq, Inhabited
+
+def TypeObservation.resolve (observed : TypeObservation) (expected : StaticTypeDesc) :
+    Except Error ResolvedType :=
+  if observed.Matches expected then
+    .ok { expected, oid := observed.oid, arrayOid := observed.arrayOid }
+  else
+    .error (.schemaDrift s!"type metadata drift for {expected.key}")
+
+theorem TypeObservation.resolve_success
+    (observed : TypeObservation) (expected : StaticTypeDesc) (resolved : ResolvedType)
+    (success : observed.resolve expected = .ok resolved) :
+    observed.Matches expected ∧ resolved.expected = expected ∧
+      resolved.oid = observed.oid ∧ resolved.arrayOid = observed.arrayOid := by
+  unfold resolve at success
+  split at success
+  next matching =>
+    cases success
+    exact ⟨matching, rfl, rfl, rfl⟩
+  next => cases success
+
+theorem TypeObservation.resolve_exists_iff
+    (observed : TypeObservation) (expected : StaticTypeDesc) :
+    (∃ resolved, observed.resolve expected = .ok resolved) ↔ observed.Matches expected := by
+  constructor
+  · rintro ⟨resolved, success⟩
+    exact (observed.resolve_success expected resolved success).1
+  · intro matching
+    exact ⟨{ expected, oid := observed.oid, arrayOid := observed.arrayOid },
+      by simp [resolve, matching]⟩
 
 structure ResolvedColumn where
   expected : StaticColumnDesc
@@ -259,14 +325,14 @@ structure ParamSpec where
   name : String
   ty : Pgx.TypeRef
   nullable : Bool
-  deriving Repr, BEq, Inhabited
+  deriving Repr, BEq, DecidableEq, Inhabited
 
 structure ColumnSpec where
   name : String
   ty : Pgx.TypeRef
   nullable : Bool
   origin : Option Pgx.ColumnKey := none
-  deriving Repr, BEq, Inhabited
+  deriving Repr, BEq, DecidableEq, Inhabited
 
 structure EncodedValue where
   format : UInt16
@@ -289,7 +355,7 @@ structure CommandResult where
   tag : String
   deriving Repr, BEq, Inhabited
 
-def QueryResult (cardinality : Pgx.Cardinality) (row : Type) : Type :=
+@[expose] def QueryResult (cardinality : Pgx.Cardinality) (row : Type) : Type :=
   match cardinality with
   | .execute => CommandResult
   | .exactlyOne => row
@@ -678,7 +744,9 @@ def resolvePreparedParams (catalog : ResolvedCatalog db)
     (params : Array ParamSpec) : Except Error (Array ResolvedType) :=
   params.mapM fun param => catalog.resolveType param.ty.key
 
-private def physicalOrigin (catalog : ResolvedCatalog db)
+namespace PreparedResults
+
+@[expose] def resolveOrigin (catalog : ResolvedCatalog db)
     (columnName : String) (origin : Pgx.ColumnKey) : Except Error PhysicalColumnOrigin := do
   let some relation := catalog.resolveRelation? origin.relation
     | throw (.queryDrift
@@ -689,20 +757,49 @@ private def physicalOrigin (catalog : ResolvedCatalog db)
         s!"result column {columnName} has an unresolved symbolic origin")
   pure { tableOid := relation.oid, attnum := column.attnum }
 
-private def expandedResultFormats (columnCount : Nat)
+@[expose] def expandFormats (columnCount : Nat)
     (formats : Array UInt16) : Except Error (Array UInt16) := do
   unless formats.isEmpty || formats.size == 1 || formats.size == columnCount do
     throw (.queryDrift
       s!"result format vector has {formats.size} entries; expected 0, 1, or {columnCount}")
-  for format in formats do
-    unless format == 0 || format == 1 do
-      throw (.queryDrift s!"unsupported PostgreSQL result format {format}")
+  match formats.find? (fun format => !(format == 0 || format == 1)) with
+  | some format => throw (.queryDrift s!"unsupported PostgreSQL result format {format}")
+  | none => pure ()
   if formats.isEmpty then
     pure (Array.replicate columnCount 0)
   else if formats.size == 1 then
     pure (Array.replicate columnCount formats[0]!)
   else
     pure formats
+
+structure Resolution where
+  resolved : ResolvedType
+  column : PreparedColumnPlan
+  deriving Inhabited
+
+@[expose] def resolveOne (catalog : ResolvedCatalog db) (column : ColumnSpec)
+    (format : UInt16) : Except Error Resolution := do
+  let resolved ← match catalog.resolveType column.ty.key with
+    | .ok value => pure value
+    | .error _ => throw (.queryDrift
+        s!"result column {column.name} has an unresolved symbolic type")
+  let origin ← column.origin.mapM (resolveOrigin catalog column.name)
+  pure {
+    resolved
+    column := {
+      name := column.name
+      typeOid := resolved.oid
+      typeMod := column.ty.typmod.getD (-1)
+      origin
+      format
+    }
+  }
+
+@[expose] def resolve (catalog : ResolvedCatalog db) (columns : Array ColumnSpec)
+    (formats : Array UInt16) : Except Error (Array Resolution) :=
+  (Array.range columns.size).mapM fun i => resolveOne catalog columns[i]! formats[i]!
+
+end PreparedResults
 
 private def verifyPreparedColumnsReference (expected : Array PreparedColumnPlan)
     (actual : Array Pg.Protocol.ColumnDesc) (checkFormat : Bool) :
@@ -733,7 +830,27 @@ private def verifyPreparedColumnsReference (expected : Array PreparedColumnPlan)
         throw (.queryDrift
           s!"result column {want.name} changed wire format")
 
-private def verifyPreparedColumnsCandidateLoop
+namespace PreparedColumns
+
+@[inline, expose] def verifyOne (want : PreparedColumnPlan) (got : Pg.Protocol.ColumnDesc)
+    (index : Nat) (checkFormat : Bool) : Except Error Unit := do
+  unless got.name == want.name do
+    throw (.queryDrift
+      s!"result column {index + 1} changed name from {want.name} to {got.name}")
+  unless got.typeOid == want.typeOid do
+    throw (.queryDrift s!"result column {want.name} changed PostgreSQL type")
+  unless got.typeMod == want.typeMod do
+    throw (.queryDrift s!"result column {want.name} changed type modifier")
+  match want.origin with
+  | some origin =>
+    unless got.tableOid == origin.tableOid && got.attnum == origin.attnum do
+      throw (.queryDrift s!"result column {want.name} changed symbolic origin")
+  | none => pure ()
+  if checkFormat then
+    unless got.format == want.format do
+      throw (.queryDrift s!"result column {want.name} changed wire format")
+
+@[expose] def verifyLoop
     (expected : @& Array PreparedColumnPlan)
     (actual : @& Array Pg.Protocol.ColumnDesc) (checkFormat : Bool)
     (limit index : USize) (expectedLimitBound : limit.toNat ≤ expected.size)
@@ -750,25 +867,7 @@ private def verifyPreparedColumnsCandidateLoop
       Nat.lt_of_lt_of_le (USize.lt_iff_toNat_lt.mp indexLt) actualLimitBound
     let want := expected.uget index expectedBound
     let got := actual.uget index actualBound
-    unless got.name == want.name do
-      throw (.queryDrift
-        s!"result column {index.toNat + 1} changed name from {want.name} to {got.name}")
-    unless got.typeOid == want.typeOid do
-      throw (.queryDrift
-        s!"result column {want.name} changed PostgreSQL type")
-    unless got.typeMod == want.typeMod do
-      throw (.queryDrift
-        s!"result column {want.name} changed type modifier")
-    match want.origin with
-    | some origin =>
-      unless got.tableOid == origin.tableOid && got.attnum == origin.attnum do
-        throw (.queryDrift
-          s!"result column {want.name} changed symbolic origin")
-    | none => pure ()
-    if checkFormat then
-      unless got.format == want.format do
-        throw (.queryDrift
-          s!"result column {want.name} changed wire format")
+    verifyOne want got index.toNat checkFormat
     let next := index + 1
     have nextToNat : next.toNat = index.toNat + 1 := by
       rw [USize.toNat_add, USize.toNat_one, Nat.mod_eq_of_lt]
@@ -778,7 +877,7 @@ private def verifyPreparedColumnsCandidateLoop
     have nextBound : next ≤ limit := by
       rw [USize.le_iff_toNat_le, nextToNat]
       exact USize.lt_iff_toNat_lt.mp indexLt
-    verifyPreparedColumnsCandidateLoop expected actual checkFormat limit next
+    verifyLoop expected actual checkFormat limit next
       expectedLimitBound actualLimitBound nextBound
 termination_by limit.toNat - index.toNat
 decreasing_by
@@ -788,12 +887,10 @@ decreasing_by
   have := USize.lt_iff_toNat_lt.mp indexLt
   omega
 
-private def verifyPreparedColumnsCandidate (expected : Array PreparedColumnPlan)
+@[expose] def verify (expected : Array PreparedColumnPlan)
     (actual : Array Pg.Protocol.ColumnDesc) (checkFormat : Bool) :
     Except Error Unit :=
   if sizeEq : actual.size = expected.size then
-    -- Lean's array executor guarantees representable runtime sizes are
-    -- strictly below `USize.size`, so `Array.usize` covers the complete array.
     let limit := expected.usize
     let expectedLimitBound : limit.toNat ≤ expected.size := by
       simp only [limit, Array.usize, Nat.toUSize_eq, USize.toNat_ofNat']
@@ -803,15 +900,17 @@ private def verifyPreparedColumnsCandidate (expected : Array PreparedColumnPlan)
     let indexBound : (0 : USize) ≤ limit := by
       rw [USize.le_iff_toNat_le, USize.toNat_zero]
       exact Nat.zero_le _
-    verifyPreparedColumnsCandidateLoop expected actual checkFormat limit 0
+    verifyLoop expected actual checkFormat limit 0
       expectedLimitBound actualLimitBound indexBound
   else
     .error (.queryDrift
       s!"result column count changed from {expected.size} to {actual.size}")
 
+end PreparedColumns
+
 namespace PreparedColumnVerificationBenchmark
 
-/-- Exact former logical verifier for semantic and counter differentials. -/
+/-- Range-indexed verifier for descriptor and performance comparisons. -/
 @[noinline] def verifyReference (expected : Array PreparedColumnPlan)
     (actual : Array Pg.Protocol.ColumnDesc) (checkFormat : Bool) :
     Except Error Unit :=
@@ -821,17 +920,39 @@ namespace PreparedColumnVerificationBenchmark
 @[noinline] def verifyCandidate (expected : Array PreparedColumnPlan)
     (actual : Array Pg.Protocol.ColumnDesc) (checkFormat : Bool) :
     Except Error Unit :=
-  verifyPreparedColumnsCandidate expected actual checkFormat
+  PreparedColumns.verify expected actual checkFormat
 
 end PreparedColumnVerificationBenchmark
 
-/-- The logical definition preserves the former Range-loop semantics exactly;
-compiled production uses the proof-bounded native-index implementation. -/
-@[implemented_by verifyPreparedColumnsCandidate]
-private def verifyPreparedColumns (expected : Array PreparedColumnPlan)
-    (actual : Array Pg.Protocol.ColumnDesc) (checkFormat : Bool) :
-    Except Error Unit :=
-  verifyPreparedColumnsReference expected actual checkFormat
+namespace PreparedParams
+
+@[expose] def verifyOne (expected : ParamSpec) (resolved : ResolvedType)
+    (actual : UInt32) (index : Nat) : Except Error Unit := do
+  unless resolved.expected.key == expected.ty.key do
+    throw (.queryDrift s!"resolved parameter {index + 1} changed symbolic type")
+  unless actual == resolved.oid do
+    throw (.queryDrift s!"parameter {index + 1} changed PostgreSQL type")
+
+@[expose] def verifyLoop (expected : Array ParamSpec) (resolved : Array ResolvedType)
+    (actual : Array UInt32) (resolvedSize : resolved.size = expected.size)
+    (actualSize : actual.size = expected.size) (index : Nat) : Except Error Unit := do
+  if bound : index < expected.size then
+    verifyOne expected[index] (resolved[index]'(by omega)) (actual[index]'(by omega)) index
+    verifyLoop expected resolved actual resolvedSize actualSize (index + 1)
+  else pure ()
+termination_by expected.size - index
+
+@[expose] def verify (expected : Array ParamSpec) (resolved : Array ResolvedType)
+    (actual : Array UInt32) : Except Error Unit := do
+  if resolvedSize : resolved.size = expected.size then
+    if actualSize : actual.size = expected.size then
+      verifyLoop expected resolved actual resolvedSize actualSize 0
+    else throw (.queryDrift
+      s!"parameter count changed from {expected.size} to {actual.size}")
+  else throw (.queryDrift
+    s!"resolved parameter plan has {resolved.size} entries; expected {expected.size}")
+
+end PreparedParams
 
 /-- Finish a connection-bound plan after Parse/Describe has succeeded.  All
 symbolic result types and origins are converted to physical descriptors here,
@@ -841,37 +962,12 @@ def createPreparedQueryPlan (catalog : ResolvedCatalog db) (cacheKey contractHas
     (params : Array ParamSpec) (resolvedParams : Array ResolvedType)
     (columns : Array ColumnSpec) (resultFormats : Array UInt16)
     (statement : Pg.Statement) : Except Error (PreparedQueryPlan db) := do
-  unless resolvedParams.size == params.size do
-    throw (.queryDrift
-      s!"resolved parameter plan has {resolvedParams.size} entries; expected {params.size}")
-  unless statement.paramTypes.size == params.size do
-    throw (.queryDrift
-      s!"parameter count changed from {params.size} to {statement.paramTypes.size}")
-  for i in [0:params.size] do
-    let resolved := resolvedParams[i]!
-    unless resolved.expected.key == params[i]!.ty.key do
-      throw (.queryDrift s!"resolved parameter {i + 1} changed symbolic type")
-    unless statement.paramTypes[i]! == resolved.oid do
-      throw (.queryDrift s!"parameter {i + 1} changed PostgreSQL type")
-  let formats ← expandedResultFormats columns.size resultFormats
-  let mut results : Array ResolvedType := #[]
-  let mut preparedColumns : Array PreparedColumnPlan := #[]
-  for i in [0:columns.size] do
-    let column := columns[i]!
-    let resolved ← match catalog.resolveType column.ty.key with
-      | .ok value => pure value
-      | .error _ => throw (.queryDrift
-          s!"result column {column.name} has an unresolved symbolic type")
-    results := results.push resolved
-    let origin ← column.origin.mapM (physicalOrigin catalog column.name)
-    preparedColumns := preparedColumns.push {
-      name := column.name
-      typeOid := resolved.oid
-      typeMod := column.ty.typmod.getD (-1)
-      origin
-      format := formats[i]!
-    }
-  verifyPreparedColumns preparedColumns statement.columns false
+  PreparedParams.verify params resolvedParams statement.paramTypes
+  let formats ← PreparedResults.expandFormats columns.size resultFormats
+  let resolutions ← PreparedResults.resolve catalog columns formats
+  let results := resolutions.map (·.resolved)
+  let preparedColumns := resolutions.map (·.column)
+  PreparedColumns.verify preparedColumns statement.columns false
   let statementNameUtf8 :=
     Pg.Protocol.Frontend.EncodedUtf8.ofString statement.name
   pure {
@@ -885,6 +981,32 @@ def createPreparedQueryPlan (catalog : ResolvedCatalog db) (cacheKey contractHas
     resultFormats
     statementNameUtf8
   }
+
+theorem createPreparedQueryPlan_postcondition
+    (catalog : ResolvedCatalog db) (cacheKey contractHash : String)
+    (params : Array ParamSpec) (resolvedParams : Array ResolvedType)
+    (columns : Array ColumnSpec) (resultFormats : Array UInt16)
+    (statement : Pg.Statement) (plan : PreparedQueryPlan db)
+    (accepted : createPreparedQueryPlan catalog cacheKey contractHash params resolvedParams
+      columns resultFormats statement = .ok plan) :
+    plan.cacheKey = cacheKey ∧ plan.contractHash = contractHash ∧
+      plan.statement = statement ∧ plan.params = resolvedParams ∧
+      plan.resultFormats = resultFormats ∧
+      plan.resolve = (fun key => catalog.resolveType key) ∧
+      PreparedParams.verify params resolvedParams statement.paramTypes = .ok () ∧
+      PreparedColumns.verify plan.columns statement.columns false = .ok () ∧
+      ∃ formats resolutions,
+        PreparedResults.expandFormats columns.size resultFormats = .ok formats ∧
+        PreparedResults.resolve catalog columns formats = .ok resolutions ∧
+        plan.results = resolutions.map (·.resolved) ∧
+        plan.columns = resolutions.map (·.column) := by
+  simp only [createPreparedQueryPlan, bind, Except.bind, pure, Except.pure] at accepted
+  repeat first
+    | contradiction
+    | split at accepted
+  all_goals try simp only [Except.ok.injEq] at accepted
+  all_goals try subst plan
+  all_goals simp_all
 
 /-- Constant-time defense against handing a ready plan to a different query
 contract.  Generated cache identities already bind the database contract,
@@ -911,9 +1033,9 @@ def verifyPreparedQueryIdentity (plan : PreparedQueryPlan db)
 
 /-- Validate each portal RowDescription against the cached numeric plan.  This
 remains on every execution and runs before any generated decoder. -/
-def verifyPreparedResultColumns (plan : PreparedQueryPlan db)
+@[expose] def verifyPreparedResultColumns (plan : PreparedQueryPlan db)
     (actual : Array Pg.Protocol.ColumnDesc) : Except Error Unit :=
-  verifyPreparedColumns plan.columns actual true
+  PreparedColumns.verify plan.columns actual true
 
 private def expectedOid (catalog : ResolvedCatalog db) (ref : Pgx.TypeRef) :
     Except Error UInt32 := do

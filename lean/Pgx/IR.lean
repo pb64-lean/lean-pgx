@@ -41,7 +41,7 @@ structure CompositeFieldIR where
   ordinal : Nat
   ty : TypeRef
   collation : Option CollationKey := none
-  deriving Repr, BEq, Inhabited
+  deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Named composite metadata.  Fields are deliberately not marked NOT NULL:
 PostgreSQL table constraints do not constrain values of the table's row type
@@ -103,6 +103,9 @@ structure DomainIR where
   key : TypeKey
   base : TypeRef
   notNull : Bool
+  /-- Catalog evidence for the bytewise string operations used by local checks. -/
+  collationDeterministic : Bool := true
+  collation : Option CollationKey := none
   defaultExpr : Option String := none
   /-- Legacy/raw normalized definitions retained for snapshot compatibility
   and diagnostics. Typed local constraints are populated independently from
@@ -139,6 +142,7 @@ structure RelationColumnIR where
   generated : Bool := false
   defaultExpr : Option String := none
   collation : Option CollationKey := none
+  collationDeterministic : Bool := true
   deriving Repr, BEq, Inhabited
 
 structure RelationIR where
@@ -611,7 +615,8 @@ private def relationColumnAtom (column : RelationColumnIR) : String :=
   atom column.name ++ atom (toString column.ordinal) ++ typeRefAtom column.ty ++
     boolAtom column.nullable ++ boolAtom column.identity ++ boolAtom column.generated ++
     optionAtom atom column.defaultExpr ++ optionAtom (fun key =>
-      atom key.schema ++ atom key.name) column.collation
+      atom key.schema ++ atom key.name) column.collation ++
+    boolAtom column.collationDeterministic
 
 private def relationAtom (relation : RelationIR) : String :=
   relationKeyAtom relation.key ++ atom relation.kind.tag ++
@@ -723,7 +728,8 @@ private def domainConstraintAtom (value : DomainConstraintIR) : String :=
 private def domainAtom (value : DomainIR) : String :=
   typeKeyAtom value.key ++ typeRefAtom value.base ++ boolAtom value.notNull ++
     optionAtom atom value.defaultExpr ++ arrayAtom id value.constraints ++
-    arrayAtom domainConstraintAtom value.localConstraints
+    arrayAtom domainConstraintAtom value.localConstraints ++
+    boolAtom value.collationDeterministic ++ optionAtom collationKeyAtom value.collation
 
 private def viewAtom (value : ViewIR) : String :=
   relationKeyAtom value.relation ++ atom value.definition ++

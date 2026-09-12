@@ -1,0 +1,153 @@
+module
+
+public import Pgx.Typed.Descriptors
+public import Pgx.Typed.Execution
+public import Pg.Connection
+
+public section
+
+namespace Pgx.Typed.Session
+
+@[expose] def sqlLiteral (value : String) : String :=
+  "E'" ++ (value.replace "\\" "\\\\").replace "'" "''" ++ "'"
+
+@[expose] def sqlIdentifier (value : String) : String :=
+  "\"" ++ value.replace "\"" "\"\"" ++ "\""
+
+@[expose] def searchPath (db : DatabaseDesc) : String :=
+  String.intercalate ", " (db.session.searchPath.map sqlIdentifier).toList
+
+@[expose] def stringsSetting (db : DatabaseDesc) : String :=
+  if db.session.standardConformingStrings then "on" else "off"
+
+inductive Command where
+  | currentSetting (connection : Pg.Connection) (name : String)
+  | setConfig (connection : Pg.Connection) (name value : String)
+  | effectiveSearchPath (connection : Pg.Connection)
+
+@[expose] def Command.connection : Command → Pg.Connection
+  | .currentSetting connection _ | .setConfig connection _ _ | .effectiveSearchPath connection => connection
+
+@[expose] def Command.sql : Command → String
+  | .currentSetting _ name => s!"SELECT pg_catalog.current_setting({sqlLiteral name})"
+  | .setConfig _ name value => s!"SELECT pg_catalog.set_config({sqlLiteral name}, {sqlLiteral value}, false)"
+  | .effectiveSearchPath _ =>
+      "SELECT schema_name FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) \
+       WITH ORDINALITY AS path(schema_name, ordinal) ORDER BY ordinal"
+
+@[expose] def Outcome (_ : Command) := Except Pg.Error (Array Pg.Rows)
+
+@[expose] def oneResult (context : String) (result : Except Pg.Error (Array Pg.Rows)) :
+    Except Error Pg.Rows := do
+  let results ← result.mapError Error.postgres
+  if results.size = 1 then pure results[0]!
+  else throw (.schemaDrift s!"{context}: expected one result set, received {results.size}")
+
+@[expose] def cell (context : String) (row : Array (Option ByteArray)) : Except Error String := do
+  let some value := row[0]?
+    | throw (.schemaDrift s!"{context}: result row has no column 0")
+  let some bytes := value
+    | throw (.schemaDrift s!"{context}: result column 0 is NULL")
+  let some value := String.fromUTF8? bytes
+    | throw (.schemaDrift s!"{context}: result column 0 is not UTF-8")
+  pure value
+
+@[expose] def setting (name : String) (result : Except Pg.Error (Array Pg.Rows)) :
+    Except Error String := do
+  let context := s!"read session setting {name}"
+  let rows ← oneResult context result
+  let some row := rows.rows[0]?
+    | throw (.schemaDrift s!"{context}: no row returned")
+  unless rows.rows.size == 1 do
+    throw (.schemaDrift s!"{context}: expected one row, received {rows.rows.size}")
+  cell context row
+
+@[expose] def installed (name : String) (result : Except Pg.Error (Array Pg.Rows)) :
+    Except Error Unit := do
+  let context := s!"install session setting {name}"
+  let rows ← oneResult context result
+  if rows.rows.size = 1 then pure ()
+  else throw (.schemaDrift s!"{context}: expected one row, received {rows.rows.size}")
+
+@[expose] def effectivePath (result : Except Pg.Error (Array Pg.Rows)) : Except Error (Array String) := do
+  let rows ← oneResult "read effective search_path" result
+  rows.rows.mapM (cell "read effective search_path")
+
+@[expose] def parseBool (value : String) : Except Error Bool :=
+  match value with
+  | "t" | "true" | "on" => .ok true
+  | "f" | "false" | "off" => .ok false
+  | _ => .error (.schemaDrift
+      s!"standard_conforming_strings: expected a boolean, received {value}")
+
+@[expose] def serverMajor (db : DatabaseDesc) (version : String) : Except Error Nat := do
+  let some number := version.toNat?
+    | throw (.schemaDrift s!"server_version_num: expected an unsigned integer, received {version}")
+  let major := number / 10000
+  if major != 17 && major != 18 then
+    throw (.schemaDrift
+      s!"unsupported PostgreSQL server major {major}; this runtime understands only 17 and 18")
+  else if db.serverMajors.contains major then pure major
+  else throw (.schemaDrift
+    s!"unsupported PostgreSQL server major {major}; expected one of {repr db.serverMajors}")
+
+@[expose] def call (command : Command) (decode : Outcome command → Except Error α)
+    (next : α → Execution.Program Command Outcome (Except Error β)) :
+    Execution.Program Command Outcome (Except Error β) :=
+  .call command fun result =>
+    match decode result with
+    | .error error => .done (.error error)
+    | .ok value => next value
+
+@[expose] def require (condition : Bool) (error : Error)
+    (next : Execution.Program Command Outcome (Except Error α)) :
+    Execution.Program Command Outcome (Except Error α) :=
+  if condition then next else .done (.error error)
+
+@[expose] def program (db : DatabaseDesc) (connection : Pg.Connection) :
+    Execution.Program Command Outcome (Except Error Nat) :=
+  call (.currentSetting connection "server_version_num") (setting "server_version_num") fun version =>
+  match serverMajor db version with
+  | .error error => .done (.error error)
+  | .ok major =>
+    require (db.session.encoding.toUpper == "UTF8")
+      (.schemaDrift s!"unsupported client encoding in generated contract: {db.session.encoding}") <|
+    call (.setConfig connection "search_path" (searchPath db)) (installed "search_path") fun _ =>
+    call (.setConfig connection "TimeZone" db.session.timezone) (installed "TimeZone") fun _ =>
+    call (.setConfig connection "client_encoding" db.session.encoding) (installed "client_encoding") fun _ =>
+    call (.setConfig connection "standard_conforming_strings" (stringsSetting db))
+      (installed "standard_conforming_strings") fun _ =>
+    call (.currentSetting connection "TimeZone") (setting "TimeZone") fun timezone =>
+    require (timezone == db.session.timezone)
+      (.schemaDrift s!"session TimeZone drift: expected {db.session.timezone}, received {timezone}") <|
+    call (.currentSetting connection "client_encoding") (setting "client_encoding") fun encoding =>
+    require (encoding.toUpper == db.session.encoding.toUpper)
+      (.schemaDrift s!"session client_encoding drift: expected {db.session.encoding}, received {encoding}") <|
+    call (.currentSetting connection "standard_conforming_strings") (setting "standard_conforming_strings") fun strings =>
+    match parseBool strings with
+    | .error error => .done (.error error)
+    | .ok standard =>
+      require (standard == db.session.standardConformingStrings)
+        (.schemaDrift s!"session standard_conforming_strings drift: expected \
+          {db.session.standardConformingStrings}, received {strings}") <|
+      call (.effectiveSearchPath connection) effectivePath fun path =>
+      require (path == db.session.searchPath)
+        (.schemaDrift s!"effective search_path drift: expected {repr db.session.searchPath}, received {repr path}") <|
+      .done (.ok major)
+
+structure Receipt (db : DatabaseDesc) (connection : Pg.Connection) where
+  private mk ::
+  serverMajor : Nat
+  accepted : ∃ trace, Execution.Executes (program db connection) trace (.ok serverMajor)
+
+private def invoke (command : Command) : Std.Async.Async (Outcome command) :=
+  Pg.Connection.query command.connection command.sql
+
+def run (db : DatabaseDesc) (connection : Pg.Connection) :
+    Std.Async.Async (Except Error (Receipt db connection)) :=
+  (program db connection).interpretWith invoke fun result evidence =>
+    match result with
+    | .error error => .error error
+    | .ok major => .ok ⟨major, evidence⟩
+
+end Pgx.Typed.Session

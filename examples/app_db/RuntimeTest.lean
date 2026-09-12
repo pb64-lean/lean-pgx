@@ -132,6 +132,83 @@ private def insertOrganization (conn : Pg.Connection) : Async Int64 := do
   | .ok id => pure id
   | .error error => fail s!"decode organization id: {error}"
 
+/-- Compare generated CHECK acceptance with PostgreSQL admission. Every attempted
+write is rolled back, including statement-level CHECK failures. -/
+private def exerciseSourceContracts (raw : Pg.Connection)
+    (checked : Pgx.Typed.CheckedConnection AppDb.database) : Async Unit := do
+  for small in (#[-8, -7, 0, 1, 9, 10, 20] : Array Int16) do
+    let accepted := (AppDb.Types.AppBoundedSmallint.validate { toBase := small }).isOk
+    let _ ← pg! "begin domain source-contract fixture" (← raw.exec "BEGIN")
+    let result ← raw.exec s!"SELECT ({small})::app.bounded_smallint"
+    let _ ← pg! "rollback domain source-contract fixture" (← raw.exec "ROLLBACK")
+    match result with
+    | .ok _ => unless accepted do fail s!"domain SQL accepted rejected Lean value {small}"
+    | .error error =>
+      unless !accepted && error.sqlState? == some "23514" do
+        fail s!"domain source-contract mismatch for {small}: {error}"
+  for small in (#[0, 1] : Array Int16) do
+    let smallValue ← match AppDb.Types.AppBoundedSmallint.validate { toBase := small } with
+      | .ok value => pure value
+      | .error error => fail s!"construct bounded source-contract fixture: {error}"
+    for medium in (#[none, some (-100), some (-99), some 100, some 101] : Array (Option Int32)) do
+      for enabled in (#[none, some false, some true] : Array (Option Bool)) do
+        for text in #["", " x ", "λx", "abcdefghijkx"] do
+          let value : AppDb.Schema.App.ConstraintProofCases.Data := {
+            id := 1, smallValue, mediumValue := medium, enabled, textValue := text
+          }
+          let accepted := (AppDb.Schema.App.ConstraintProofCases.validate value).isOk
+          let mediumSql := medium.map toString |>.getD "NULL"
+          let enabledSql := enabled.map (fun b => if b then "TRUE" else "FALSE") |>.getD "NULL"
+          let textSql := "'" ++ text.replace "'" "''" ++ "'"
+          let _ ← pg! "begin table source-contract fixture" (← raw.exec "BEGIN")
+          let result ← raw.exec s!"INSERT INTO app.constraint_proof_cases VALUES \
+            (1, {small}, {mediumSql}, {enabledSql}, {textSql})"
+          match result with
+          | .ok _ =>
+            unless accepted do
+              fail s!"table SQL accepted rejected Lean value: {small}, {mediumSql}, {enabledSql}, {textSql}"
+            let rows ← typed! "decode source-contract renamed projection"
+              (← AppDb.Queries.ListConstraintCases.run checked {})
+            let some row := rows[0]? | fail "source-contract query returned no row"
+            unless rows.size == 1 && row.val.id == 1 &&
+                AppDb.Types.AppBoundedSmallint.toBase row.val.smallAlias == small &&
+                row.val.mediumAlias == medium && row.val.enabledAlias == enabled &&
+                row.val.textAlias == text do
+              fail "source-contract query changed decoded field observations"
+          | .error error =>
+            unless !accepted && error.sqlState? == some "23514" do
+              fail s!"table source-contract mismatch: {small}, {mediumSql}, {enabledSql}, {textSql}: {error}"
+          let _ ← pg! "rollback table source-contract fixture" (← raw.exec "ROLLBACK")
+
+private def exerciseIntervalTypmods (raw : Pg.Connection) : Async Unit := do
+  let declarations : Array (Int × String) := #[
+    (4 * 65536 + 65535, "YEAR"), (2 * 65536 + 65535, "MONTH"),
+    (6 * 65536 + 65535, "YEAR TO MONTH"), (8 * 65536 + 65535, "DAY"),
+    (1024 * 65536 + 65535, "HOUR"), (1032 * 65536 + 65535, "DAY TO HOUR"),
+    (2048 * 65536 + 65535, "MINUTE"), (3072 * 65536 + 65535, "HOUR TO MINUTE"),
+    (3080 * 65536 + 65535, "DAY TO MINUTE"), (4096 * 65536 + 65535, "SECOND"),
+    (6144 * 65536 + 65535, "MINUTE TO SECOND"), (7168 * 65536 + 65535, "HOUR TO SECOND"),
+    (7176 * 65536 + 65535, "DAY TO SECOND"), (32767 * 65536 + 65535, ""),
+    (32767 * 65536 + 3, "(3)"), (7176 * 65536 + 3, "DAY TO SECOND(3)")]
+  let values : Array Pg.PgInterval := #[{}, { months := 24 }, { months := 25, days := -2 },
+    { months := -24, micros := -7200000000 }, { days := 3, micros := 3660000000 },
+    { micros := -3660000001 }, { months := 1, days := -30, micros := 123000 }, { micros := 123456 }]
+  for (modifier, declaration) in declarations do
+    for value in values do
+      let evaluation := Pgx.Constraint.evaluatePgIntervalPrecisionTypmod
+        (some (Int32.ofInt modifier)) (some value)
+      let accepted := match evaluation with
+        | .ok .true => true
+        | _ => false
+      let rows ← pg! "interval coercion" (← raw.query
+        s!"SELECT CAST('{value}' AS INTERVAL {declaration})")
+      let some result := rows[0]? | fail "interval coercion omitted result"
+      let coerced ← match result.get (α := Pg.PgInterval) 0 0 with
+        | .ok value => pure value
+        | .error error => fail s!"decode coerced interval: {error}"
+      unless accepted == (coerced == value) do
+        fail s!"interval admission mismatch: {declaration}, {repr value}, {repr coerced}"
+
 /-- A transient server failure during first preparation must not be classified
 as descriptor drift or poison the checked connection's prepared cache. -/
 private def exerciseTransientPrepareFailure
@@ -210,6 +287,38 @@ private def exerciseGeneratedQueries
     fail s!"missing exactlyOne row returned the wrong error: {error}"
   | .ok _ =>
     fail "missing exactlyOne row unexpectedly decoded successfully"
+
+private def exercisePreparedIdentity
+    (conn : Pgx.Typed.CheckedConnection AppDb.database) : Async Unit := do
+  let ref : Pgx.TypeRef := { key := { schema := "pg_catalog", name := "int8", kind := .base }, typmod := none }
+  let spec : Pgx.Typed.QuerySpec AppDb.database Int64 Int64 .exactlyOne := {
+    name := "runtime_exact_prepared_identity"
+    sql := "SELECT $1::bigint AS value"
+    contractHash := "manual-runtime-identity"
+    cacheKey := "manual-runtime-identity"
+    params := #[{ name := "input", ty := ref, nullable := false }]
+    columns := #[{ name := "value", ty := ref, nullable := false }]
+    encode := fun catalog value => do
+      let encoded ← Pgx.Typed.encodeBuiltin catalog ref value
+      pure { values := #[encoded.value], formats := #[encoded.format] }
+    decode := fun catalog columns values =>
+      Pgx.Typed.decodeBuiltin (α := Int64) catalog ref columns[0]!.format values[0]!
+  }
+  let first ← typed! "prepare exact manual identity" (← Pgx.Typed.fetchOne spec conn 42)
+  unless first == 42 do fail "manual identity baseline returned an unexpected value"
+  let aliases := #[
+    { spec with sql := "SELECT ($1::bigint + 1) AS value" },
+    { spec with params := #[{ name := "different", ty := ref, nullable := false }] },
+    { spec with columns := #[{ name := "value", ty := ref, nullable := true }] },
+    { spec with resultFormats := #[1] }
+  ]
+  for alias in aliases do
+    match ← Pgx.Typed.fetchOne alias conn 42 with
+    | .error (.queryDrift _) => pure ()
+    | .error error => fail s!"aliased prepared identity returned the wrong error: {error}"
+    | .ok _ => fail "same hash/key and arity accepted different SQL or descriptors"
+  let retained ← typed! "reuse original exact identity" (← Pgx.Typed.fetchOne spec conn 43)
+  unless retained == 43 do fail "rejected alias disturbed the original prepared statement"
 
 private def exerciseNullableCheck
     (conn : Pgx.Typed.CheckedConnection AppDb.database)
@@ -376,6 +485,7 @@ private def exerciseStoredConstraintViolations
     (raw : Pg.Connection)
     (conn : Pgx.Typed.CheckedConnection AppDb.database)
     (organizationId : Int64) : Async Unit := do
+  let _ ← pg! "begin stored-constraint fixture" (← raw.exec "BEGIN")
   let _ ← pg! "drop NOT VALID CHECK for invalid-row fixture" (← raw.exec
     "ALTER TABLE app.users DROP CONSTRAINT users_organization_id_positive")
   let _ ← pg! "insert negative organization key fixture" (← raw.exec
@@ -416,6 +526,12 @@ private def exerciseStoredConstraintViolations
 
   let _ ← pg! "drop domain CHECK for invalid-domain fixture" (← raw.exec
     "ALTER DOMAIN app.email_address DROP CONSTRAINT email_address_shape")
+  match ← AppDb.attach raw with
+  | .error (.schemaDrift message) =>
+      unless message.contains "domain CHECK constraint drift for app.email_address" do
+        fail s!"domain CHECK removal reported unrelated drift: {message}"
+  | .error error => fail s!"domain CHECK removal returned the wrong error: {error}"
+  | .ok _ => fail "attachment accepted a removed domain CHECK"
   let _ ← pg! "insert row violating generated domain CHECK" (← raw.exec
     ("INSERT INTO app.users (organization_id, email, status, display_name) " ++
      "VALUES (" ++ toString organizationId ++
@@ -424,30 +540,7 @@ private def exerciseStoredConstraintViolations
     "email_address_shape"
     (← AppDb.Queries.FindUserByEmail.run conn { email := "x" })
 
-  -- Return the relation-constraint catalog to the generated contract before
-  -- later fresh attachments.  The invalid rows have served their decoder
-  -- tests and must be removed before the validated table constraints can be
-  -- recreated.  This disposable fixture leaves the dropped domain CHECK in
-  -- place: PostgreSQL cannot add it back while an array of that domain exists,
-  -- and domain CHECKs are revalidated locally rather than attachment metadata.
-  let _ ← pg! "remove invalid stored-check fixtures" (← raw.exec
-    "DELETE FROM app.users WHERE email::text IN (\
-      'invalid-positive@example.com', 'invalid-row@example.com', \
-      'invalid-multicol@example.com', 'x')")
-  let _ ← pg! "remove negative organization fixture" (← raw.exec
-    "DELETE FROM app.organizations WHERE id = -1")
-  let _ ← pg! "restore NOT VALID CHECK fixture" (← raw.exec
-    "ALTER TABLE app.users \
-      ADD CONSTRAINT users_organization_id_positive \
-      CHECK (organization_id > 0) NOT VALID")
-  let _ ← pg! "restore display-name CHECK fixture" (← raw.exec
-    "ALTER TABLE app.users \
-      ADD CONSTRAINT users_display_name_not_blank \
-      CHECK (char_length(btrim(display_name)) > 0)")
-  let _ ← pg! "restore multi-column CHECK fixture" (← raw.exec
-    "ALTER TABLE app.users \
-      ADD CONSTRAINT users_disabled_name_required \
-      CHECK (status <> 'disabled'::app.user_status OR display_name IS NOT NULL)")
+  let _ ← pg! "restore stored-constraint fixture" (← raw.exec "ROLLBACK")
 
 private def expectQueryDrift
     (conn : Pgx.Typed.CheckedConnection AppDb.database) : Async Unit := do
@@ -579,6 +672,9 @@ private def runAcceptance (options : Options) : Async Unit := do
     replayMigrations raw options.migrations
     verifyGeneratedNotValidMetadata
     let checked ← attach! "attach generated AppDb" raw
+    exerciseSourceContracts raw checked
+    exerciseIntervalTypmods raw
+    exercisePreparedIdentity checked
     exerciseTransientPrepareFailure raw checked
     let organizationId ← insertOrganization raw
     exerciseGeneratedQueries checked organizationId

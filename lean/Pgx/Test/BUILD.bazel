@@ -109,6 +109,20 @@ lean_test(
 )
 
 lean_test(
+    name = "checked_query_test",
+    srcs = ["CheckedQuery.lean"],
+    deps = ["//lean/Pgx/Typed:query"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "session_test",
+    srcs = ["Session.lean"],
+    deps = ["//lean/Pgx/Typed:session"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
     name = "typed_test",
     srcs = ["Typed.lean"],
     deps = ["//lean/Pgx/Typed:catalog"],
@@ -168,6 +182,13 @@ lean_test(
     name = "constraint_semantics_test",
     srcs = ["ConstraintSemantics.lean"],
     deps = ["//lean/Pgx/Constraint:semantics"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "source_meaning_test",
+    srcs = ["SourceMeaning.lean"],
+    deps = ["//lean/Pgx/Constraint:source_evaluation"],
     strip_module_prefix = "lean",
 )
 

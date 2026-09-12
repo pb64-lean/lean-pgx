@@ -106,7 +106,10 @@ The executable subset includes:
 - Boolean and enum equality;
 - character length;
 - one-argument `btrim`;
-- `POSITION`;
+- `POSITION` with catalog-verified deterministic, compatible input collations
+  (the default collation is neutral; distinct nondefault implicit collations
+  are rejected). Domain casts use the target domain's collation; base casts
+  retain the input collation;
 - nested domains;
 - modeled type modifiers; and
 - casts proved not to change the modeled value.

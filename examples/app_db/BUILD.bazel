@@ -7,7 +7,9 @@ load(
     "pg_live_test",
     "pg_query_set",
 )
-load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library", "lean_test")
+load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_binary", "lean_library", "lean_test")
+load("//:assurance.bzl", "PGX_ALLOWED_AXIOMS")
+load(":assurance_types.bzl", "GENERATED_SOURCE_TYPES")
 
 package(default_visibility = ["//visibility:private"])
 
@@ -26,6 +28,7 @@ pg_query_set(
         "queries/find_user_by_email.sql",
         "queries/get_user_by_id.sql",
         "queries/list_users.sql",
+        "queries/list_constraint_cases.sql",
         "queries/list_users_with_profile.sql",
         "queries/list_type_sample_view.sql",
         "queries/mix_user_rows.sql",
@@ -43,6 +46,7 @@ lean_pg_library(
         "migrations/0002_tables.sql",
         "migrations/0003_indexes.sql",
         "migrations/0004_broader_types.sql",
+        "migrations/0005_constraint_contracts.sql",
     ],
     queries = ":queries",
     schemas = ["app"],
@@ -58,6 +62,34 @@ lean_test(
     name = "consumer_test",
     srcs = ["Consumer.lean"],
     deps = [":app_db"],
+)
+
+lean_assurance_test(
+    name = "source_assurance",
+    allowed_axioms = PGX_ALLOWED_AXIOMS,
+    module_prefixes = ["AppDb"],
+    unaudited_module_prefixes = ["Pgx", "Pg", "TLS13", "Tls", "HaclStar"],
+    policy_mode = "exact",
+    principal_theorems = GENERATED_SOURCE_TYPES.keys(),
+    principal_theorem_types = GENERATED_SOURCE_TYPES,
+    expected_unsafe_constants = [],
+    expected_partial_definitions = [],
+    expected_opaque_constants = [],
+    expected_implemented_by = {},
+    expected_extern_declarations = {},
+    expected_native_targets = [
+        "@tls13-lean++_repo_rules+hacl//:hacl",
+        "@tls13-lean+//HaclStar:hacl_shim",
+        "@tls13-lean+//HaclStar:lean_runtime_headers",
+    ],
+    deps = [":app_db", ":source_query_proof"],
+)
+
+lean_library(
+    name = "source_query_proof",
+    srcs = ["AppDb/SourceQueryProof.lean"],
+    deps = [":app_db", "//lean/Pgx/Typed:query_laws"],
+    strip_module_prefix = "examples/app_db",
 )
 
 lean_binary(

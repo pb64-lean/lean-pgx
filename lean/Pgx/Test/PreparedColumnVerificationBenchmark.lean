@@ -3,9 +3,8 @@ import Pgx.Typed.Descriptors
 /-!
 Focused differential benchmark for prepared result-column verification.
 
-The reference is the former Range/indexed production loop. The candidate is
-the exact proof-bounded native-`USize` implementation used by compiled
-production. The measured success path obtains fresh ownership of both arrays
+The reference uses Range indexing. The candidate uses the production
+native-`USize` implementation. The measured success path obtains fresh ownership of both arrays
 on every iteration. A full digest of every expected and actual descriptor
 field is computed once before measurement; each successful verifier call then
 accumulates only that constant-size digest token. Preparation, PostgreSQL

@@ -15,16 +15,6 @@ namespace Pgx.Typed
 
 open Std.Async
 
-private def queryKey (db : DatabaseDesc)
-    (spec : QuerySpec db Params Row cardinality) : String :=
-  if spec.cacheKey.isEmpty then
-    queryCacheKey db.contractHash spec.contractHash spec.sql
-  else
-    spec.cacheKey
-
-private def statementName (key : String) : String :=
-  "pgx_" ++ String.ofList (key.toList.take 48)
-
 private def executionFailure (error : Pg.Error) : Error :=
   match error with
   | .server fields =>
@@ -35,43 +25,34 @@ private def executionFailure (error : Pg.Error) : Error :=
       .postgres error
   | _ => .postgres error
 
-private def acceptCachedPlan (key : String) (spec : QuerySpec db Params Row cardinality)
-    (plan : PreparedQueryPlan db) : Except Error (PreparedQueryPlan db) := do
-  verifyPreparedQueryIdentity plan key spec.contractHash spec.params.size
+private def acceptCachedPlan (conn : CheckedConnection db)
+    (identity : Preparation.Identity) (spec : QuerySpec db Params Row cardinality)
+    (receipt : Preparation.Receipt conn.raw conn.catalog) :
+    Except Error (Preparation.For conn.raw conn.catalog identity) := do
+  verifyPreparedQueryIdentity receipt.plan identity.cacheKey spec.contractHash spec.params.size
     spec.columns.size spec.resultFormats.size
-  pure plan
+  if same : receipt.identity = identity then pure ⟨receipt, same⟩
+  else throw (.queryDrift "prepared query cache identity aliases different SQL or descriptors")
 
 private def prepareChecked (db : DatabaseDesc)
     (spec : QuerySpec db Params Row cardinality) (conn : CheckedConnection db) :
-    Async (Except Error (PreparedQueryPlan db)) := do
-  let key := queryKey db spec
+    Async (Except Error (Preparation.For conn.raw conn.catalog (.ofSpec spec))) := do
+  let identity := Preparation.Identity.ofSpec spec
+  let key := identity.cacheKey
   match ← Internal.beginPrepare conn key with
-  | .ready plan => pure (acceptCachedPlan key spec plan)
+  | .ready receipt => pure (acceptCachedPlan conn identity spec receipt)
   | .failed error => pure (.error error)
   | .wait completion => do
     let result ← await completion
-    pure <| result.bind (acceptCachedPlan key spec)
+    pure <| result.bind (acceptCachedPlan conn identity spec)
   | .owner =>
-    match resolvePreparedParams conn.catalog spec.params with
-    | .error error =>
-      let result := Except.error error
-      Internal.completePrepare conn key result
-      pure result
-    | .ok resolvedParams =>
-      let paramOids := resolvedParams.map (fun value => value.oid)
-      match ← Pg.Connection.prepare conn.raw (statementName key) spec.sql paramOids with
-      | .error error =>
-        let result := Except.error (Internal.preparationFailure error)
-        Internal.completePrepare conn key result
-        pure result
-      | .ok statement =>
-        let result := createPreparedQueryPlan conn.catalog key spec.contractHash spec.params
-          resolvedParams spec.columns spec.resultFormats statement
-        -- Parse/Describe succeeded, so any subsequent descriptor-plan failure
-        -- must remain sticky: retrying this named statement would collide with
-        -- the one PostgreSQL has already installed on this session.
-        Internal.completePrepare conn key result true
-        pure result
+    match ← Preparation.run conn.raw conn.catalog identity with
+    | .error failure =>
+      Internal.completePrepare conn key (.error failure.error) failure.installed
+      pure (.error failure.error)
+    | .ok receipt =>
+      Internal.completePrepare conn key (.ok receipt.val) true
+      pure (.ok receipt)
 
 private def validateEncodedParams (expected : Nat) (encoded : @& EncodedParams) :
     Except Error Unit := do
@@ -86,6 +67,34 @@ private def validateEncodedParams (expected : Nat) (encoded : @& EncodedParams) 
     throw (.encode s!"unsupported PostgreSQL parameter format {format}")
   | none => pure ()
 
+/-- The Bind payload has exactly the declared parameter arity and uses only
+PostgreSQL's text or binary format codes. Value meaning is supplied separately
+by the selected parameter codec's law. -/
+def EncodedParams.WellFormed (expected : Nat) (encoded : EncodedParams) : Prop :=
+  encoded.values.size = expected ∧ encoded.formats.size = expected ∧
+    ∀ format ∈ encoded.formats, format = 0 ∨ format = 1
+
+private theorem validateEncodedParams_success {expected : Nat} {encoded : EncodedParams}
+    (accepted : validateEncodedParams expected encoded = .ok ()) :
+    encoded.WellFormed expected := by
+  simp only [validateEncodedParams, bind, Except.bind, pure, Except.pure,
+    throw, throwThe, MonadExceptOf.throw] at accepted
+  split at accepted
+  · rename_i values
+    split at accepted
+    · rename_i formats
+      cases validFormats : encoded.formats.find? (fun format => !(format == 0 || format == 1)) with
+      | some format => simp only [validFormats] at accepted; contradiction
+      | none =>
+        refine ⟨by simpa using values, by simpa using formats, ?_⟩
+        have valid := Array.find?_eq_none.mp validFormats
+        intro format member
+        by_cases zero : format = 0
+        · exact .inl zero
+        · exact .inr (by simpa [zero] using valid format member)
+    · contradiction
+  · contradiction
+
 namespace ParameterValidationBenchmark
 
 /-- Exact production validation seam for the focused differential benchmark. -/
@@ -99,35 +108,6 @@ end ParameterValidationBenchmark
     (plan : @& PreparedQueryPlan db) (encoded : @& EncodedParams) :=
   Pg.Connection.executeSpansUtf8 conn plan.statementNameUtf8 encoded.values
     encoded.formats plan.resultFormats
-
-private def runChecked (db : DatabaseDesc)
-    (spec : QuerySpec db Params Row cardinality) (conn : CheckedConnection db)
-    (params : Params) : Async (Except Error (PreparedQueryPlan db × Pg.SpanRows)) := do
-  let plan ← match ← prepareChecked db spec conn with
-    | .error error => return .error error
-    | .ok plan => pure plan
-  let encodedResult := match spec.preparedEncode with
-    | some encode => encode plan.resolve plan.params params
-    | none => spec.encode conn.catalog params
-  -- Keep these synchronous admission branches nested: lifting either success
-  -- into `Async` would allocate and bind an already-resolved task.
-  match encodedResult with
-  | .error error => pure (.error error)
-  | .ok encoded =>
-    match validateEncodedParams spec.params.size encoded with
-    | .error error => pure (.error error)
-    | .ok () => do
-      let rows ← match ← executePreparedSpans conn.raw plan encoded with
-        | .error error =>
-          let failure := executionFailure error
-          Internal.markPreparedDrift conn plan.cacheKey failure
-          return .error failure
-        | .ok rows => pure rows
-      match verifyPreparedResultColumns plan rows.columns with
-      | .error error =>
-        Internal.markPreparedDrift conn plan.cacheKey error
-        pure (.error error)
-      | .ok () => pure (.ok (plan, rows))
 
 private def decodeRowReference (spec : QuerySpec db Params Row cardinality)
     (plan : PreparedQueryPlan db)
@@ -376,48 +356,262 @@ private def decodeManyRows (spec : QuerySpec db Params Row .many)
     (rows : Array Pg.Protocol.DataRowSpans) : Except Error (Array Row) :=
   decodeManyRowsReference spec plan catalog columns rows
 
+namespace CheckedQuery
+
+/-- Exactly the selected codec callback, without the adapter's arity guard.
+Codec observation laws concern this leaf, not checked query execution. -/
+def decodeValues (spec : QuerySpec db Params Row cardinality)
+    (catalog : ResolvedCatalog db) (plan : PreparedQueryPlan db)
+    (columns : Array Pg.Protocol.ColumnDesc) (values : Pg.Protocol.DataRowSpans) :
+    Except Error Row :=
+  match spec.preparedSpanDecoderBundle with
+  | some bundle => bundle.row plan.resolve plan.results columns values
+  | none =>
+    match spec.preparedSpanDecode with
+    | some decode => decode plan.resolve plan.results columns values
+    | none =>
+      match spec.preparedDecode with
+      | some decode => decode plan.resolve plan.results columns values.materialize
+      | none => spec.decode catalog columns values.materialize
+
+private theorem decodeRow_success {spec : QuerySpec db Params Row cardinality}
+    {catalog : ResolvedCatalog db} {plan : PreparedQueryPlan db}
+    {columns : Array Pg.Protocol.ColumnDesc} {values : Pg.Protocol.DataRowSpans} {row : Row}
+    (decoded : decodeRow spec plan catalog columns values = .ok row) :
+    values.size = spec.columns.size ∧ decodeValues spec catalog plan columns values = .ok row := by
+  unfold decodeRow decodeRowReference at decoded
+  split at decoded
+  · exact ⟨‹_›, decoded⟩
+  · contradiction
+
+/-- An order- and multiplicity-preserving correspondence. -/
+inductive Corresponds (relation : α → β → Prop) : List α → List β → Prop where
+  | nil : Corresponds relation [] []
+  | cons : relation x y → Corresponds relation xs ys → Corresponds relation (x :: xs) (y :: ys)
+
+theorem Corresponds.imp {relation other : α → β → Prop}
+    (rows : Corresponds relation xs ys) (step : ∀ x y, relation x y → other x y) :
+    Corresponds other xs ys := by
+  induction rows with
+  | nil => exact .nil
+  | cons head _ ih => exact .cons (step _ _ head) ih
+
+private theorem list_mapM_success {f : α → Except ε β} {xs : List α} {ys : List β}
+    (mapped : xs.mapM f = .ok ys) : Corresponds (fun x y => f x = .ok y) xs ys := by
+  induction xs generalizing ys with
+  | nil => cases Except.ok.inj mapped; exact .nil
+  | cons x xs ih =>
+    simp only [List.mapM_cons, bind, Except.bind] at mapped
+    cases head : f x with
+    | error error => simp [head] at mapped
+    | ok value =>
+      cases tail : xs.mapM f with
+      | error error => simp [head, tail] at mapped
+      | ok rest =>
+        simp only [head, tail, pure, Except.pure, Except.ok.injEq] at mapped
+        subst ys
+        exact .cons head (ih tail)
+
+def encodeParams (spec : QuerySpec db Params Row cardinality)
+    (catalog : ResolvedCatalog db) (plan : PreparedQueryPlan db) (params : Params) :
+    Except Error EncodedParams :=
+  match spec.preparedEncode with
+  | some encode => encode plan.resolve plan.params params
+  | none => spec.encode catalog params
+
+/-- Cardinality and decoding are selected only after portal verification. -/
+def finish (spec : QuerySpec db Params Row cardinality)
+    (catalog : ResolvedCatalog db) (plan : PreparedQueryPlan db) (rows : Pg.SpanRows) :
+    Except Error (QueryResult cardinality Row) :=
+  match cardinality with
+  | .execute =>
+      if rows.rows.isEmpty then .ok { tag := rows.tag }
+      else .error (.queryDrift
+        s!"execute query unexpectedly returned {rows.rows.size} data rows")
+  | .exactlyOne =>
+      if one : rows.rows.size = 1 then
+        decodeRow spec plan catalog rows.columns rows.rows[0]
+      else .error (.cardinality "exactly one row" s!"{rows.rows.size} rows")
+  | .zeroOrOne =>
+      if rows.rows.isEmpty then .ok none
+      else if one : rows.rows.size = 1 then
+        some <$> decodeRow spec plan catalog rows.columns rows.rows[0]
+      else .error (.cardinality "zero or one row" s!"{rows.rows.size} rows")
+  | .many => decodeManyRows spec plan catalog rows.columns rows.rows
+
+/-- The observed row count and decoder correspondence, preserving row order
+and duplicates. Each decoded row has the declared field arity. -/
+@[expose] def Finishes (spec : QuerySpec db Params Row cardinality)
+    (catalog : ResolvedCatalog db) (plan : PreparedQueryPlan db) (rows : Pg.SpanRows)
+    (result : QueryResult cardinality Row) : Prop :=
+  match cardinality with
+  | .execute => rows.rows = #[] ∧ result.tag = rows.tag
+  | .exactlyOne => ∃ values, rows.rows = #[values] ∧ values.size = spec.columns.size ∧
+      decodeValues spec catalog plan rows.columns values = .ok result
+  | .zeroOrOne =>
+      (rows.rows = #[] ∧ result = none) ∨
+      ∃ values value, rows.rows = #[values] ∧ result = some value ∧
+        values.size = spec.columns.size ∧
+        decodeValues spec catalog plan rows.columns values = .ok value
+  | .many => Corresponds
+      (fun values value => values.size = spec.columns.size ∧
+        decodeValues spec catalog plan rows.columns values = .ok value)
+      rows.rows.toList result.toList
+
+theorem finish_success {spec : QuerySpec db Params Row cardinality}
+    {catalog : ResolvedCatalog db} {plan : PreparedQueryPlan db} {rows : Pg.SpanRows}
+    {result : QueryResult cardinality Row}
+    (finished : finish spec catalog plan rows = .ok result) :
+    Finishes spec catalog plan rows result := by
+  cases cardinality with
+  | execute =>
+    simp only [finish] at finished
+    split at finished
+    · cases Except.ok.inj finished
+      exact ⟨by simpa using ‹rows.rows.isEmpty = true›, rfl⟩
+    · contradiction
+  | exactlyOne =>
+    simp only [finish] at finished
+    split at finished
+    · rename_i one
+      obtain ⟨values, shape⟩ := Array.size_eq_one_iff.mp one
+      refine ⟨values, shape, ?_⟩
+      simp only [shape, Array.getElem_singleton] at finished
+      exact decodeRow_success (spec := spec) finished
+    · contradiction
+  | zeroOrOne =>
+    simp only [finish] at finished
+    split at finished
+    · exact .inl ⟨by simpa using ‹rows.rows.isEmpty = true›, (Except.ok.inj finished).symm⟩
+    · split at finished
+      · rename_i one
+        obtain ⟨values, shape⟩ := Array.size_eq_one_iff.mp one
+        simp only [shape, Array.getElem_singleton] at finished
+        cases decoded : decodeRow spec plan catalog rows.columns values with
+        | error error => simp [decoded, Functor.map, Except.map] at finished
+        | ok value =>
+          simp only [decoded, Functor.map, Except.map, Except.ok.injEq] at finished
+          exact .inr ⟨values, value, shape, finished.symm, decodeRow_success decoded⟩
+      · contradiction
+  | many =>
+    have mapped : rows.rows.toList.mapM (decodeRowReference spec plan catalog rows.columns) =
+        .ok result.toList := by
+      rw [← Array.toList_mapM]
+      simpa only [finish, decodeManyRows, decodeManyRowsReference, Functor.map, Except.map] using
+        congrArg (Functor.map Array.toList) finished
+    exact (list_mapM_success mapped).imp fun _ _ decoded => decodeRow_success decoded
+
+inductive Command (conn : CheckedConnection db) (spec : QuerySpec db Params Row cardinality) where
+  | prepare
+  | execute (receipt : Preparation.For conn.raw conn.catalog (.ofSpec spec))
+      (encoded : EncodedParams)
+  | markDrift (key : String) (error : Error)
+
+@[expose] def Outcome (conn : CheckedConnection db) (spec : QuerySpec db Params Row cardinality) :
+    Command conn spec → Type
+  | .prepare => Except Error (Preparation.For conn.raw conn.catalog (.ofSpec spec))
+  | .execute _ _ => Except Pg.Error Pg.SpanRows
+  | .markDrift _ _ => Unit
+
+def program (conn : CheckedConnection db) (spec : QuerySpec db Params Row cardinality)
+    (params : Params) : Execution.Program (Command conn spec) (Outcome conn spec)
+      (Except Error (QueryResult cardinality Row)) :=
+  .call .prepare fun
+    | .error error => .done (.error error)
+    | .ok receipt =>
+        let plan := receipt.val.plan
+        match encodeParams spec conn.catalog plan params with
+        | .error error => .done (.error error)
+        | .ok encoded =>
+            match validateEncodedParams spec.params.size encoded with
+            | .error error => .done (.error error)
+            | .ok () => .call (.execute receipt encoded) fun
+                | .error error =>
+                    let failure := executionFailure error
+                    .call (.markDrift plan.cacheKey failure) fun () => .done (.error failure)
+                | .ok rows =>
+                    match verifyPreparedResultColumns plan rows.columns with
+                    | .error error =>
+                        .call (.markDrift plan.cacheKey error) fun () => .done (.error error)
+                    | .ok () => .done (finish spec conn.catalog plan rows)
+
+/-- Successful checked execution binds the actual encoded values through an
+exact connection/catalog/query preparation receipt, checks portal descriptors,
+and applies cardinality/decoding to those exact returned rows. -/
+theorem success_trace {conn : CheckedConnection db}
+    {spec : QuerySpec db Params Row cardinality} {params : Params}
+    {trace : List (Execution.Event (Command conn spec) (Outcome conn spec))}
+    {result : QueryResult cardinality Row}
+    (executed : Execution.Executes (program conn spec params) trace (.ok result)) :
+    ∃ receipt encoded rows,
+      trace = [⟨.prepare, .ok receipt⟩, ⟨.execute receipt encoded, .ok rows⟩] ∧
+      encodeParams spec conn.catalog receipt.val.plan params = .ok encoded ∧
+      encoded.WellFormed spec.params.size ∧
+      verifyPreparedResultColumns receipt.val.plan rows.columns = .ok () ∧
+      finish spec conn.catalog receipt.val.plan rows = .ok result := by
+  cases executed with
+  | call executed =>
+    rename_i preparation
+    cases preparation with
+    | error error => cases executed
+    | ok receipt =>
+      cases encoding : encodeParams spec conn.catalog receipt.val.plan params with
+      | error error => simp only [encoding] at executed; cases executed
+      | ok encoded =>
+        simp only [encoding] at executed
+        cases valid : validateEncodedParams spec.params.size encoded with
+        | error error => simp only [valid] at executed; cases executed
+        | ok acceptedParams =>
+          cases acceptedParams
+          simp only [valid] at executed
+          cases executed with
+          | call executed =>
+            rename_i execution
+            cases execution with
+            | error error => cases executed with | call executed => cases executed
+            | ok rows =>
+              cases columns : verifyPreparedResultColumns receipt.val.plan rows.columns with
+              | error error =>
+                simp only [columns] at executed
+                cases executed with | call executed => cases executed
+              | ok acceptedColumns =>
+                cases acceptedColumns
+                simp only [columns] at executed
+                obtain ⟨rfl, returned⟩ := Execution.executes_done_iff.mp executed
+                exact ⟨receipt, encoded, rows, rfl, encoding,
+                  validateEncodedParams_success valid, columns, returned.symm⟩
+
+private def invoke (conn : CheckedConnection db) (spec : QuerySpec db Params Row cardinality) :
+    (command : Command conn spec) → Async (Outcome conn spec command)
+  | .prepare => prepareChecked db spec conn
+  | .execute receipt encoded => executePreparedSpans conn.raw receipt.val.plan encoded
+  | .markDrift key error => Internal.markPreparedDrift conn key error
+
+/-- The public cardinality APIs all interpret this certified program. -/
+def run (conn : CheckedConnection db) (spec : QuerySpec db Params Row cardinality)
+    (params : Params) : Async (Except Error (QueryResult cardinality Row)) :=
+  (program conn spec params).interpretWith (invoke conn spec) fun result _ => result
+
+end CheckedQuery
+
 /-- Execute a checked command that has no result columns. -/
 def execute (spec : QuerySpec db Params Row .execute)
-    (conn : CheckedConnection db) (params : Params) :
-    Async (Except Error CommandResult) := do
-  match ← runChecked db spec conn params with
-  | .error error => pure (.error error)
-  | .ok (_, rows) =>
-    if rows.rows.isEmpty then pure (.ok { tag := rows.tag })
-    else pure (.error (.queryDrift
-      s!"execute query unexpectedly returned {rows.rows.size} data rows"))
+    (conn : CheckedConnection db) (params : Params) : Async (Except Error CommandResult) :=
+  CheckedQuery.run conn spec params
 
 /-- Execute a checked query whose application contract requires one row. -/
 def fetchOne (spec : QuerySpec db Params Row .exactlyOne)
-    (conn : CheckedConnection db) (params : Params) :
-    Async (Except Error Row) := do
-  match ← runChecked db spec conn params with
-  | .error error => pure (.error error)
-  | .ok (plan, rows) =>
-    match rows.rows with
-    | #[values] => pure (decodeRow spec plan conn.catalog rows.columns values)
-    | values => pure (.error (.cardinality "exactly one row" s!"{values.size} rows"))
+    (conn : CheckedConnection db) (params : Params) : Async (Except Error Row) :=
+  CheckedQuery.run conn spec params
 
-/-- Execute a checked query whose application contract permits at most one
-row. -/
+/-- Execute a checked query whose application contract permits at most one row. -/
 def fetchOptional (spec : QuerySpec db Params Row .zeroOrOne)
-    (conn : CheckedConnection db) (params : Params) :
-    Async (Except Error (Option Row)) := do
-  match ← runChecked db spec conn params with
-  | .error error => pure (.error error)
-  | .ok (plan, rows) =>
-    match rows.rows with
-    | #[] => pure (.ok none)
-    | #[values] => pure (some <$> decodeRow spec plan conn.catalog rows.columns values)
-    | values => pure (.error (.cardinality "zero or one row" s!"{values.size} rows"))
+    (conn : CheckedConnection db) (params : Params) : Async (Except Error (Option Row)) :=
+  CheckedQuery.run conn spec params
 
 /-- Execute a checked query returning all buffered rows in server order. -/
 def fetchMany (spec : QuerySpec db Params Row .many)
-    (conn : CheckedConnection db) (params : Params) :
-    Async (Except Error (Array Row)) := do
-  match ← runChecked db spec conn params with
-  | .error error => pure (.error error)
-  | .ok (plan, rows) =>
-    pure (decodeManyRows spec plan conn.catalog rows.columns rows.rows)
+    (conn : CheckedConnection db) (params : Params) : Async (Except Error (Array Row)) :=
+  CheckedQuery.run conn spec params
 
 end Pgx.Typed

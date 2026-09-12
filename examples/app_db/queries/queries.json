@@ -83,6 +83,11 @@
       }
     ]
   },
+  "list_constraint_cases.sql": {
+    "leanName": "ListConstraintCases",
+    "cardinality": "many",
+    "parameters": []
+  },
   "mix_user_rows.sql": {
     "leanName": "MixUserRows",
     "cardinality": "exactlyOne",

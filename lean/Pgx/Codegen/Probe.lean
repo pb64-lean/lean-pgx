@@ -526,6 +526,8 @@ private structure CatalogType where
   delimiter : String
   relationOid : Option UInt32
   notNull : Bool
+  collationDeterministic : Bool := true
+  collation : Option Pgx.CollationKey := none
   defaultExpr : Option String
   deriving Inhabited
 
@@ -667,11 +669,14 @@ private def typeCatalogSql : String :=
   kindSql "bt" ++ " END, " ++
   "CASE WHEN t.typtype = 'd' AND t.typtypmod <> -1 THEN t.typtypmod::text ELSE NULL END, " ++
   "t.typnotnull::text, t.typdefault, NULLIF(t.typelem, 0)::text, " ++
-  "t.typdelim::text, NULLIF(t.typrelid, 0)::text " ++
+  "t.typdelim::text, NULLIF(t.typrelid, 0)::text, " ++
+  "COALESCE(coll.collisdeterministic, true)::text, cns.nspname, coll.collname " ++
   "FROM pg_catalog.pg_type AS t " ++
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = t.typnamespace " ++
   "LEFT JOIN pg_catalog.pg_type AS bt ON bt.oid = NULLIF(t.typbasetype, 0) " ++
   "LEFT JOIN pg_catalog.pg_namespace AS bns ON bns.oid = bt.typnamespace " ++
+  "LEFT JOIN pg_catalog.pg_collation AS coll ON coll.oid = NULLIF(t.typcollation, 0) " ++
+  "LEFT JOIN pg_catalog.pg_namespace AS cns ON cns.oid = coll.collnamespace " ++
   "ORDER BY t.oid"
 
 private def parseCatalogType (row : Array (Option ByteArray)) : Except Error CatalogType := do
@@ -705,9 +710,14 @@ private def parseCatalogType (row : Array (Option ByteArray)) : Except Error Cat
   let relationOid ← match ← cell? context row 12 with
     | none => pure none
     | some value => some <$> parseUInt32 context value
+  let collationDeterministic ← parseBool context (← cell context row 13)
+  let collation ← match ← cell? context row 14, ← cell? context row 15 with
+    | none, none => pure none
+    | some schema, some name => pure (some { schema, name })
+    | _, _ => throw (.catalog s!"{context}: incomplete type collation identity")
   pure {
     oid, key := { schema, name, kind }, base, elementOid, delimiter,
-    relationOid, notNull, defaultExpr
+    relationOid, notNull, defaultExpr, collationDeterministic, collation
   }
 
 private def loadTypes (conn : Pg.Connection) :
@@ -1114,6 +1124,8 @@ private def loadDomains (conn : Pg.Connection) (schemas : Array String)
         key := ty.key
         base
         notNull := ty.notNull
+        collationDeterministic := ty.collationDeterministic
+        collation := ty.collation
         defaultExpr := ty.defaultExpr
       }
   let sql :=
@@ -1194,7 +1206,7 @@ private def columnCatalogSql : String :=
   "a.attnotnull::text, t.typnotnull::text, " ++
   "(a.attidentity <> '')::text, (a.attgenerated <> '')::text, " ++
   "pg_catalog.pg_get_expr(ad.adbin, ad.adrelid, true), " ++
-  "cns.nspname, coll.collname " ++
+  "cns.nspname, coll.collname, COALESCE(coll.collisdeterministic, true)::text " ++
   "FROM pg_catalog.pg_class AS c " ++
   "JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid " ++
   "JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid " ++
@@ -1254,6 +1266,8 @@ private def loadRelations (conn : Pg.Connection) (schemas : Array String)
           let defaultExpr ← cell? "read pg_attribute" row 9
           let collationSchema ← cell? "read pg_attribute" row 10
           let collationName ← cell? "read pg_attribute" row 11
+          let collationDeterministic ← parseBool "read pg_attribute"
+            (← cell "read pg_attribute" row 12)
           let collation ← match collationSchema, collationName with
             | none, none => pure none
             | some schema, some name => pure (some { schema, name })
@@ -1268,6 +1282,7 @@ private def loadRelations (conn : Pg.Connection) (schemas : Array String)
             generated
             defaultExpr
             collation
+            collationDeterministic
           }, attributeNotNull)
         match parsed with
         | .error error => return .error error
