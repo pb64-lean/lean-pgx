@@ -10,26 +10,17 @@ Security-sensitive reports belong in the private channel described in
 
 ## Development setup
 
-Use sibling checkouts with this layout:
-
-```text
-workspace/
-├── lean-pgx/
-├── pg-lean/
-├── rules_lean/
-└── tls13-lean/
-```
-
-Use a Linux or macOS POSIX host with Bazel directory runfiles enabled. Install
-Bazel or Bazelisk, Nix, Bash, and the editor toolchain named by
-[`lean-toolchain`](lean-toolchain). The root `MODULE.bazel` contains local
-development overrides and registers the Nix-backed Lean toolchain.
+Clone `lean-pgx` and use a Linux or macOS POSIX host with Bazel directory
+runfiles enabled. Install Bazel or Bazelisk, Nix, and Bash. The root
+`MODULE.bazel` pins its Lean dependencies to public GitHub archives and
+registers the Nix-backed Lean 4.35.0 toolchain. For editor support, install
+the toolchain named by [`lean-toolchain`](lean-toolchain).
 
 Run the authoritative checks from the repository root:
 
 ```sh
-bazel build //...
-bazel test //...
+bazel build --lockfile_mode=error //...
+bazel test --lockfile_mode=error //... --test_output=errors
 ```
 
 Changes to Bazel rules, module extensions, repository labels, or public build
@@ -37,20 +28,27 @@ APIs must also pass the separately rooted dependency-mode fixture (it is
 excluded from the parent workspace by `.bazelignore`):
 
 ```sh
-(cd integration/downstream && bazel test //... --lockfile_mode=error)
+(cd integration/downstream && \
+  bazel build --lockfile_mode=error :widget_db && \
+  bazel test --lockfile_mode=error //... --test_output=errors)
 ```
 
-The committed module lockfile is read-only during ordinary commands. After an
-intentional `MODULE.bazel` or extension dependency change, refresh it explicitly
-and review the resulting diff:
+Update the committed lockfiles after intentional Bazel module or extension
+dependency changes. Run the builds below, then review both lockfile diffs.
 
 ```sh
-bazel mod graph --lockfile_mode=update
+bazel build --lockfile_mode=update //...
+(cd integration/downstream && bazel build --lockfile_mode=update :widget_db)
 ```
 
-`lake build` is useful for editor feedback, but a passing Lake build does not
-replace Bazel validation. Bazel owns code generation, transient PostgreSQL
-lifecycle, compatibility fixtures, and the release-shaped dependency graph.
+Use the pinned Lean 4.35.0 toolchain for Lake builds. Lake resolves its public
+Git dependencies from `lake-manifest.json`. Bazel also checks code generation,
+transient PostgreSQL lifecycle, and compatibility fixtures.
+
+```sh
+nix --extra-experimental-features nix-command shell \
+  --file ./nix/default.nix lean4_upstream_std --command lake build
+```
 
 ## Change guidelines
 

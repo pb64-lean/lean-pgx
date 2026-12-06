@@ -41,7 +41,7 @@ private def intervalFields : IO Unit := do
   for mask in [4, 2, 6, 8, 1024, 1032, 2048, 3072, 3080, 4096, 6144, 7168, 7176, 32767] do
     assert! (decodeRawIntervalField (Int32.ofInt (mask * 65536 + 65535))).isOk
 
-def main : IO UInt32 := do
+private def characterTypmods : IO Unit := do
   -- PostgreSQL stores varchar(n)/bpchar(n) as n + the four-byte varlena
   -- header.  Both canonical `none` and the raw sentinel -1 are unbounded.
   assert! okEq (decodeRawCharacterTypmod 9) (some 5)
@@ -77,6 +77,7 @@ def main : IO UInt32 := do
   assert! failed (decodeRawCharacterTypmod (-2))
   assert! failed (evaluateCharacterTypmod (some 4) (some ""))
 
+private def decodeNumericTypmods : IO Unit := do
   -- numeric(precision, scale) is packed as
   -- ((precision << 16) | (scale & 0x7ff)) + 4.  The scale is signed.
   assert! okEq (decodeRawNumericTypmod 655366)
@@ -97,6 +98,7 @@ def main : IO UInt32 := do
   assert! failed (decodeRawNumericTypmod 66564)  -- scale -1024
   assert! failed (decodeRawNumericTypmod 66563)  -- scale 1023
 
+private def evaluateNumericTypmods : IO Unit := do
   -- Exact values pass numeric(10,2); overflow and values which would need
   -- PostgreSQL's coercive rounding fail locally.
   assert! okEq (evaluateNumericTypmod (some 655366)
@@ -142,6 +144,7 @@ def main : IO UInt32 := do
   }
   assert! failed (evaluateNumericTypmod (some 655366) (some hiddenFraction))
 
+private def temporalTypmods : IO Unit := do
   -- time/timestamp/timestamptz store a direct precision in 0..6.  Lean's
   -- temporal values use nanoseconds, so unmodified values still have to be
   -- aligned to PostgreSQL's microsecond resolution.
@@ -171,6 +174,7 @@ def main : IO UInt32 := do
   assert! okEq (evaluateMultirangeBounds (evaluateTimeTypmod none)
     #[alignedRange, lossyRange]) .false
 
+private def intervalPrecision : IO Unit := do
   -- Interval range and precision share one Int32.  Full range with precision
   -- three is (0x7fff << 16) | 3; 0xffff means full precision.
   assert! okEq (decodeRawIntervalPrecisionTypmod (-1)) (none : Option Nat)
@@ -186,6 +190,13 @@ def main : IO UInt32 := do
   assert! okEq (evaluateIntervalPrecisionTypmod (some 2147418115) none) .unknown
   assert! okEq (evaluatePgIntervalPrecisionTypmod (some 2147418115)
     (some { micros := 123000 })) .true
+
+def main : IO UInt32 := do
+  characterTypmods
+  decodeNumericTypmods
+  evaluateNumericTypmods
+  temporalTypmods
+  intervalPrecision
   intervalFields
   return 0
 

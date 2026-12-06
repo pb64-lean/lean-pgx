@@ -12,29 +12,38 @@ local_path_override(
     path = "../..",
 )
 
-# Local overrides make this checkout-only fixture independent of publication
-# timing.  PostgreSQL, socat, and coreutils are intentionally absent: lean-pgx
-# must provision those transitively from its own pinned Nix expression.
+# Bazel reads overrides from the root module. lean-pgx provisions PostgreSQL,
+# socat, and coreutils transitively from its own pinned Nix expression.
 bazel_dep(name = "rules_lean", version = "0.1.0")
-local_path_override(
+archive_override(
     module_name = "rules_lean",
-    path = "../../../rules_lean",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/8747b217e8a5b1f161cded119b3c337eab5c3527.tar.gz"],
+    strip_prefix = "rules_lean-8747b217e8a5b1f161cded119b3c337eab5c3527",
+    integrity = "sha256-aWkbWWh5F12JWogs5HSCC0Catl7gcH3ffzSDAX4Q3mg=",
 )
-local_path_override(
+archive_override(
     module_name = "pg-lean",
-    path = "../../../pg-lean",
+    urls = ["https://github.com/pb64-lean/pg-lean/archive/201edce53ed1fc5c912a219cc187fdb21a5b1d85.tar.gz"],
+    strip_prefix = "pg-lean-201edce53ed1fc5c912a219cc187fdb21a5b1d85",
+    integrity = "sha256-XpJZOqOTuwBLCKAs7MmpDnsRzTZp3f39kwfR4iJ+VbA=",
 )
-local_path_override(
+archive_override(
     module_name = "tls13-lean",
-    path = "../../../tls13-lean",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/8cf6e56b95b6804feed0d2c453c093ee623ec895.tar.gz"],
+    strip_prefix = "tls13-lean-8cf6e56b95b6804feed0d2c453c093ee623ec895",
+    integrity = "sha256-EQVkrho0BefZq1mJ2cajwfmXteKNPfBMoJwLa1wQO+0=",
 )
 
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "@lean_pgx//third_party/lean:nixpkgs.nix",
-    nix_file_deps = ["@lean_pgx//third_party/lean:nixpkgs.json"],
+    nix_file = "@lean_pgx//nix:toolchain.nix",
+    nix_file_deps = [
+        "@lean_pgx//nix:default.nix",
+        "@lean_pgx//nix:lean-overlay.nix",
+        "@lean_pgx//nix:sources.json",
+    ],
 )
 use_repo(lean, "lean4_toolchain")
 

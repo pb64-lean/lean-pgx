@@ -58,50 +58,23 @@ See [Support](docs/support.md) for the exact boundary and
 ## Prerequisites
 
 - Bazel or Bazelisk using the version in [`.bazelversion`](.bazelversion)
-  (currently Bazel 8.5);
-- Nix, used by Bazel to build the Lean and PostgreSQL execution tools; and
-- a Linux or macOS POSIX host with Bash and Bazel directory runfiles enabled;
-  Windows and manifest-only runfiles are not currently supported; and
-- while the modules are not published, sibling source checkouts of
-  `rules_lean`, `pg-lean`, and `tls13-lean`.
+  (currently Bazel 8.5).
+- Nix, used by Bazel to build Lean 4.35.0 and the PostgreSQL execution tools.
+- A Linux or macOS POSIX host with Bash and Bazel directory runfiles enabled.
+  Windows and manifest-only runfiles are not currently supported.
 
-For editor support, install the toolchain named in [`lean-toolchain`](lean-toolchain).
-Bazel is the authoritative build; Lake supplies the editor project model.
+The standalone checkout fetches `rules_lean`, `pg-lean`, and `tls13-lean` from
+integrity-pinned public GitHub archives. For editor support, install the Lean
+4.35.0 toolchain named in [`lean-toolchain`](lean-toolchain).
+Bazel is the authoritative build. Lake supplies the editor project model.
 
 ## Source-checkout consumer setup
 
-Until releases are published, a consuming root module can use local overrides:
-
-```starlark
-bazel_dep(name = "lean-pgx", version = "0.1.0")
-local_path_override(module_name = "lean-pgx", path = "../lean-pgx")
-
-# Local overrides in a dependency are not inherited by the root module.
-bazel_dep(name = "rules_lean", version = "0.1.0")
-local_path_override(module_name = "rules_lean", path = "../rules_lean")
-
-bazel_dep(name = "pg-lean", version = "0.1.0", repo_name = "pg_lean")
-local_path_override(module_name = "pg-lean", path = "../pg-lean")
-
-bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
-local_path_override(module_name = "tls13-lean", path = "../tls13-lean")
-
-lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
-lean.nix_toolchain(
-    name = "lean4",
-    attr = "lean4_upstream_std",
-    nix_file = "@lean-pgx//third_party/lean:nixpkgs.nix",
-    nix_file_deps = ["@lean-pgx//third_party/lean:nixpkgs.json"],
-)
-use_repo(lean, "lean4_toolchain")
-register_toolchains("@lean4_toolchain//:all")
-```
-
-The `lean-pgx` module extension owns namespaced repositories for its pinned
-PostgreSQL, `socat`, and lifecycle tools, so consumers do not declare those
-repositories or copy a private Nix extension block. This is an intentionally
-temporary source-checkout recipe; [Getting started](docs/getting-started.md) is
-the authoritative setup guide while the publication interface is finalized.
+Until releases are published, point the consuming root module at a `lean-pgx`
+checkout in any location. Declare the three public archive overrides and register
+the pinned Lean 4.35.0 toolchain in the consuming module. The `lean-pgx` module
+extension supplies the pinned PostgreSQL, `socat`, and lifecycle tools. See the
+complete configuration in [Getting started](docs/getting-started.md#2-add-the-bazel-modules).
 
 ## Minimal database target
 
@@ -195,10 +168,10 @@ logical state. Details are in [Assurance and trust](docs/assurance-and-trust.md)
 ## Development
 
 ```sh
-bazel build //...
-bazel test //...
-lake update
-lake build
+bazel build --lockfile_mode=error //...
+bazel test --lockfile_mode=error //...
+nix --extra-experimental-features nix-command shell \
+  --file ./nix/default.nix lean4_upstream_std --command lake build
 ```
 
 `bazel test //...` includes unit tests, generation from real DDL in transient

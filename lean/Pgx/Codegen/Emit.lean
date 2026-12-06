@@ -3579,14 +3579,14 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
       let column := query.columns[i]!
       cachedSpanColumns := cachedSpanColumns.push (← preparedSpanCachedColumn plan db
         column.ty column.nullable i)
-    let coreCallParts := ["decodePreparedSpanRowCore", "resolve"] ++
+    let spanRowArguments := ["resolve"] ++
       cachedSpanColumns.toList.map (fun cached => cached.arguments) ++
       ["values", "hValues"]
-    let coreCall := String.intercalate " " coreCallParts
+    let coreCall := String.intercalate " " ("decodePreparedSpanRowCore" :: spanRowArguments)
+    let preferredRowCall := String.intercalate " "
+      ("decodePreparedSpanRowPreferred" :: spanRowArguments)
     let preferredRowEqualityCall := String.intercalate " " <|
-      ["decodePreparedSpanRowPreferred_eq_core", "resolve"] ++
-        cachedSpanColumns.toList.map (fun cached => cached.arguments) ++
-        ["values", "hValues", "hFormats"]
+      ["decodePreparedSpanRowPreferred_eq_core"] ++ spanRowArguments ++ ["hFormats"]
     let preferredIndices := (Array.range cachedSpanColumns.size).filter fun index =>
       cachedSpanColumns[index]!.preferredFormat.isSome
     let preferredFormatConditions := preferredIndices.map fun index =>
@@ -3633,6 +3633,37 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
     if !preferredIndices.isEmpty then
       lines := lines ++ [
         "",
+        "@[inline] private def decodePreparedSpanRowPreferred",
+        "    (resolve : Pgx.Typed.TypeResolver)"
+      ]
+      for cached in cachedSpanColumns do
+        lines := lines ++ [cached.parameter]
+      lines := lines ++ [
+        "    (values : Pg.Protocol.DataRowSpans)",
+        s!"    (hValues : values.size = {query.columns.size}) : Except Pgx.Typed.Error Row := do",
+        "  let _ := resolve"
+      ]
+      let mut preferredDecodedNames : Array String := #[]
+      for i in [0:query.columns.size] do
+        let column := query.columns[i]!
+        let wireName := s!"decodedWire{i}"
+        lines := lines ++ [s!"  let {wireName} ← {cachedSpanColumns[i]!.preferredDecodeExpr}"]
+        match column.logicalType with
+        | none => preferredDecodedNames := preferredDecodedNames.push wireName
+        | some _ =>
+            let decodedName := s!"decoded{i}"
+            preferredDecodedNames := preferredDecodedNames.push decodedName
+            let refined ← refineLogicalColumnExpression plan db column wireName
+              s!"query {query.name} result {column.name}"
+            lines := lines ++ [s!"  let {decodedName} ← {refined}"]
+      let assignments := Array.range query.columns.size |>.map fun i =>
+        columnNames[i]! ++ " := " ++ preferredDecodedNames[i]!
+      lines := lines ++ [
+        "  let rowData : RowData := { " ++ commaSep assignments ++ " }",
+        "  match validate rowData with",
+        "  | .ok refined => pure refined",
+        "  | .error violation => throw (Pgx.Typed.Error.constraintViolation violation)",
+        "",
         "private theorem decodePreparedSpanRowPreferred_eq_core",
         "    (resolve : Pgx.Typed.TypeResolver)"
       ]
@@ -3642,32 +3673,7 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
         "    (values : Pg.Protocol.DataRowSpans)",
         s!"    (hValues : values.size = {query.columns.size})",
         s!"    (hFormats : {preferredFormatCondition}) :",
-        "    (do"
-      ]
-      let mut preferredTheoremDecodedNames : Array String := #[]
-      for i in [0:query.columns.size] do
-        let column := query.columns[i]!
-        let wireName := s!"decodedWire{i}"
-        lines := lines ++ [s!"      let {wireName} ← {cachedSpanColumns[i]!.preferredDecodeExpr}"]
-        match column.logicalType with
-        | none => preferredTheoremDecodedNames := preferredTheoremDecodedNames.push wireName
-        | some _ =>
-            let decodedName := s!"decoded{i}"
-            preferredTheoremDecodedNames := preferredTheoremDecodedNames.push decodedName
-            let refined ← refineLogicalColumnExpression plan db column wireName
-              s!"query {query.name} result {column.name}"
-            lines := lines ++ [s!"      let {decodedName} ← {refined}"]
-      if query.columns.isEmpty then
-        lines := lines ++ ["      let rowData : RowData := RowData.mk"]
-      else
-        let assignments := Array.range query.columns.size |>.map fun i =>
-          columnNames[i]! ++ " := " ++ preferredTheoremDecodedNames[i]!
-        lines := lines ++ ["      let rowData : RowData := { " ++ commaSep assignments ++ " }"]
-      lines := lines ++ [
-        "      match validate rowData with",
-        "      | .ok refined => pure refined",
-        "      | .error violation => throw (Pgx.Typed.Error.constraintViolation violation)",
-        "    ) = " ++ coreCall ++ " := by"
+        s!"    {preferredRowCall} = {coreCall} := by"
       ]
       let formatHypotheses := preferredIndices.map fun index => s!"hFormat{index}"
       if preferredIndices.size > 1 then
@@ -3677,7 +3683,7 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
       for index in preferredIndices do
         lines := lines ++ [s!"  subst format{index}"]
       lines := lines ++ [
-        "  simp only [decodePreparedSpanRowCore,",
+        "  simp only [decodePreparedSpanRowPreferred, decodePreparedSpanRowCore,",
         "    Pgx.Typed.decodePlannedBuiltinBinarySpanAt_eq_decodePlannedBuiltinSpanAt,",
         "    Pgx.Typed.decodePlannedBuiltinTextSpanAt_eq_decodePlannedBuiltinSpanAt]"
       ]
@@ -3724,31 +3730,8 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
       lines := lines ++ [
         s!"    if hFormats : {preferredFormatCondition} then",
         "      rows.mapM fun values =>",
-        s!"        if hValues : values.size = {query.columns.size} then do"
-      ]
-      let mut preferredSpanDecodedNames : Array String := #[]
-      for i in [0:query.columns.size] do
-        let column := query.columns[i]!
-        let wireName := s!"decodedWire{i}"
-        lines := lines ++ [s!"          let {wireName} ← {cachedSpanColumns[i]!.preferredDecodeExpr}"]
-        match column.logicalType with
-        | none => preferredSpanDecodedNames := preferredSpanDecodedNames.push wireName
-        | some _ =>
-            let decodedName := s!"decoded{i}"
-            preferredSpanDecodedNames := preferredSpanDecodedNames.push decodedName
-            let refined ← refineLogicalColumnExpression plan db column wireName
-              s!"query {query.name} result {column.name}"
-            lines := lines ++ [s!"          let {decodedName} ← {refined}"]
-      if query.columns.isEmpty then
-        lines := lines ++ ["          let rowData : RowData := RowData.mk"]
-      else
-        let assignments := Array.range query.columns.size |>.map fun i =>
-          columnNames[i]! ++ " := " ++ preferredSpanDecodedNames[i]!
-        lines := lines ++ ["          let rowData : RowData := { " ++ commaSep assignments ++ " }"]
-      lines := lines ++ [
-        "          match validate rowData with",
-        "          | .ok refined => pure refined",
-        "          | .error violation => throw (Pgx.Typed.Error.constraintViolation violation)",
+        s!"        if hValues : values.size = {query.columns.size} then",
+        "          " ++ preferredRowCall,
         "        else",
         s!"          throw (Pgx.Typed.dataRowArityError values.size {query.columns.size})",
         "    else",

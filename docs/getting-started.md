@@ -6,23 +6,15 @@ stable release or Bazel Central Registry entry is promised yet.
 
 ## 1. Prepare the workspace
 
-Use sibling repositories so all temporary local overrides resolve:
-
-```text
-workspace/
-├── my-service/
-├── lean-pgx/
-├── pg-lean/
-├── rules_lean/
-└── tls13-lean/
-```
+Clone `lean-pgx` to a location of your choice. Bazel fetches its three Lean
+dependencies from the public archives listed below.
 
 Install Nix and Bazel or Bazelisk. `lean-pgx` currently selects Bazel 8.5 in
 its own checkout. For Lean-aware editors, also install the toolchain selected
 by `lean-pgx/lean-toolchain`:
 
 ```sh
-elan toolchain install leanprover/lean4:v4.31.0
+elan toolchain install leanprover/lean4:v4.35.0
 ```
 
 If a language server was already running, restart it after selecting the
@@ -30,41 +22,56 @@ toolchain.
 
 ## 2. Add the Bazel modules
 
-In the consuming root `MODULE.bazel`:
+Set the path in the consuming root `MODULE.bazel` to your `lean-pgx` checkout.
+Bzlmod reads overrides from the root module, so include all three archive pins.
 
 ```starlark
 bazel_dep(name = "lean-pgx", version = "0.1.0")
-local_path_override(module_name = "lean-pgx", path = "../lean-pgx")
+local_path_override(module_name = "lean-pgx", path = "/absolute/path/to/lean-pgx")
 
 bazel_dep(name = "rules_lean", version = "0.1.0")
-local_path_override(module_name = "rules_lean", path = "../rules_lean")
+archive_override(
+    module_name = "rules_lean",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/8747b217e8a5b1f161cded119b3c337eab5c3527.tar.gz"],
+    strip_prefix = "rules_lean-8747b217e8a5b1f161cded119b3c337eab5c3527",
+    integrity = "sha256-aWkbWWh5F12JWogs5HSCC0Catl7gcH3ffzSDAX4Q3mg=",
+)
 
-bazel_dep(name = "pg-lean", version = "0.1.0", repo_name = "pg_lean")
-local_path_override(module_name = "pg-lean", path = "../pg-lean")
+archive_override(
+    module_name = "pg-lean",
+    urls = ["https://github.com/pb64-lean/pg-lean/archive/201edce53ed1fc5c912a219cc187fdb21a5b1d85.tar.gz"],
+    strip_prefix = "pg-lean-201edce53ed1fc5c912a219cc187fdb21a5b1d85",
+    integrity = "sha256-XpJZOqOTuwBLCKAs7MmpDnsRzTZp3f39kwfR4iJ+VbA=",
+)
 
-bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
-local_path_override(module_name = "tls13-lean", path = "../tls13-lean")
+archive_override(
+    module_name = "tls13-lean",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/8cf6e56b95b6804feed0d2c453c093ee623ec895.tar.gz"],
+    strip_prefix = "tls13-lean-8cf6e56b95b6804feed0d2c453c093ee623ec895",
+    integrity = "sha256-EQVkrho0BefZq1mJ2cajwfmXteKNPfBMoJwLa1wQO+0=",
+)
 
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "@lean-pgx//third_party/lean:nixpkgs.nix",
-    nix_file_deps = ["@lean-pgx//third_party/lean:nixpkgs.json"],
+    nix_file = "@lean-pgx//nix:toolchain.nix",
+    nix_file_deps = [
+        "@lean-pgx//nix:default.nix",
+        "@lean-pgx//nix:lean-overlay.nix",
+        "@lean-pgx//nix:sources.json",
+    ],
 )
 use_repo(lean, "lean4_toolchain")
 register_toolchains("@lean4_toolchain//:all")
 ```
 
-Bzlmod ignores local overrides declared by dependency modules, which is why
-the root repeats the sibling overrides. The `lean-pgx` module extension owns
-namespaced repositories for its PostgreSQL, `socat`, and coreutils execution
-dependencies. Consumers neither import that extension directly nor copy its
-repository declarations.
+The `lean-pgx` module extension provides the pinned PostgreSQL, `socat`, and
+coreutils execution dependencies through its own namespaced repositories.
 
-The block above registers the same pinned Nix-backed Lean toolchain used by the
-tested downstream fixture. A consumer that already owns a compatible Lean
-toolchain may register that instead.
+This configuration matches the pinned Lean 4.35.0 toolchain in the
+[downstream fixture](../integration/downstream/MODULE.bazel). A consumer can
+also register its own Lean 4.35.0 toolchain.
 
 ## 3. Declare DDL
 
