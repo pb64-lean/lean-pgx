@@ -64,8 +64,8 @@ See [Support](docs/support.md) for the exact boundary and
   Windows and manifest-only runfiles are not currently supported.
 
 The standalone checkout fetches `rules_lean`, `pg-lean`, and `tls13-lean` from
-integrity-pinned public GitHub archives. For editor support, install the Lean
-4.35.0 toolchain named in [`lean-toolchain`](lean-toolchain).
+integrity-pinned public GitHub archives. For Lake builds and editor support,
+use Elan to install the Lean 4.35.0 toolchain named in [`lean-toolchain`](lean-toolchain).
 Bazel is the authoritative build. Lake supplies the editor project model.
 
 ## Source-checkout consumer setup
@@ -170,8 +170,7 @@ logical state. Details are in [Assurance and trust](docs/assurance-and-trust.md)
 ```sh
 bazel build --lockfile_mode=error //...
 bazel test --lockfile_mode=error //...
-nix --extra-experimental-features nix-command shell \
-  --file ./nix/default.nix lean4_upstream_std --command lake build
+elan run "$(cat lean-toolchain)" lake build
 ```
 
 `bazel test //...` includes unit tests, generation from real DDL in transient

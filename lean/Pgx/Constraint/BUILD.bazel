@@ -1,7 +1,7 @@
 """Typed local PostgreSQL constraint IR."""
 
 load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
-load("//:assurance.bzl", "PGX_ALLOWED_AXIOMS")
+load("//:assurance.bzl", "PGX_ALLOWED_AXIOMS", "PGX_EXPECTED_NATIVE_TARGETS")
 load(":assurance_types.bzl", "SOURCE_PRINCIPAL_TYPES")
 load(":typmod_assurance_types.bzl", "TYPMOD_PRINCIPAL_TYPES")
 
@@ -51,11 +51,7 @@ lean_assurance_test(
     expected_opaque_constants = [],
     expected_implemented_by = {},
     expected_extern_declarations = {},
-    expected_native_targets = [
-        "@tls13-lean++_repo_rules+hacl//:hacl",
-        "@tls13-lean+//HaclStar:hacl_shim",
-        "@tls13-lean+//HaclStar:lean_runtime_headers",
-    ],
+    expected_native_targets = PGX_EXPECTED_NATIVE_TARGETS,
     deps = [":typmod_laws"],
 )
 
@@ -94,11 +90,7 @@ lean_assurance_test(
     expected_opaque_constants = [],
     expected_implemented_by = {},
     expected_extern_declarations = {},
-    expected_native_targets = [
-        "@tls13-lean++_repo_rules+hacl//:hacl",
-        "@tls13-lean+//HaclStar:hacl_shim",
-        "@tls13-lean+//HaclStar:lean_runtime_headers",
-    ],
+    expected_native_targets = PGX_EXPECTED_NATIVE_TARGETS,
     deps = [":source_evaluation", "//lean/Pgx/Codegen:constraint_parser"],
 )
 

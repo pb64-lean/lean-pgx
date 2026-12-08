@@ -1,7 +1,7 @@
 """Primary lean-pgx library target."""
 
 load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
-load("//:assurance.bzl", "PGX_ALLOWED_AXIOMS")
+load("//:assurance.bzl", "PGX_ALLOWED_AXIOMS", "PGX_EXPECTED_NATIVE_TARGETS")
 load("//:assurance_types.bzl", "PGX_PRINCIPAL_TYPES")
 
 package(default_visibility = ["//visibility:private"])
@@ -87,10 +87,6 @@ lean_assurance_test(
         "Pgx.Typed.Query.Pgx.Typed.decodeManyRows": "Pgx.Typed.Query.Pgx.Typed.decodeManyRowsCandidate",
     },
     expected_extern_declarations = {},
-    expected_native_targets = [
-        "@tls13-lean++_repo_rules+hacl//:hacl",
-        "@tls13-lean+//HaclStar:hacl_shim",
-        "@tls13-lean+//HaclStar:lean_runtime_headers",
-    ],
+    expected_native_targets = PGX_EXPECTED_NATIVE_TARGETS,
     deps = [":pgx", "//lean/Pgx/Typed:query_laws"],
 )

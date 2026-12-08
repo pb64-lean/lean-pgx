@@ -8,7 +8,7 @@ load(
     "pg_query_set",
 )
 load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_binary", "lean_library", "lean_test")
-load("//:assurance.bzl", "PGX_ALLOWED_AXIOMS")
+load("//:assurance.bzl", "PGX_ALLOWED_AXIOMS", "PGX_EXPECTED_NATIVE_TARGETS")
 load(":assurance_types.bzl", "GENERATED_SOURCE_TYPES")
 
 package(default_visibility = ["//visibility:private"])
@@ -77,11 +77,7 @@ lean_assurance_test(
     expected_opaque_constants = [],
     expected_implemented_by = {},
     expected_extern_declarations = {},
-    expected_native_targets = [
-        "@tls13-lean++_repo_rules+hacl//:hacl",
-        "@tls13-lean+//HaclStar:hacl_shim",
-        "@tls13-lean+//HaclStar:lean_runtime_headers",
-    ],
+    expected_native_targets = PGX_EXPECTED_NATIVE_TARGETS,
     deps = [":app_db", ":source_query_proof"],
 )
 

@@ -15,7 +15,7 @@ package «lean-pgx» where
   leanOptions := #[⟨`experimental.module, true⟩]
 
 require «pg-lean» from git
-  "https://github.com/pb64-lean/pg-lean.git" @ "201edce53ed1fc5c912a219cc187fdb21a5b1d85"
+  "https://github.com/pb64-lean/pg-lean.git" @ "1fb600232f358251f1261ea315fbcbb9db533086"
 
 @[default_target]
 lean_lib «Pgx» where

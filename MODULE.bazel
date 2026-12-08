@@ -11,27 +11,27 @@ module(
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
-    urls = ["https://github.com/pb64-lean/rules_lean/archive/8747b217e8a5b1f161cded119b3c337eab5c3527.tar.gz"],
-    strip_prefix = "rules_lean-8747b217e8a5b1f161cded119b3c337eab5c3527",
-    integrity = "sha256-aWkbWWh5F12JWogs5HSCC0Catl7gcH3ffzSDAX4Q3mg=",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz"],
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
 )
 
 # PostgreSQL client foundation.
 bazel_dep(name = "pg-lean", version = "0.1.0", repo_name = "pg_lean")
 archive_override(
     module_name = "pg-lean",
-    urls = ["https://github.com/pb64-lean/pg-lean/archive/201edce53ed1fc5c912a219cc187fdb21a5b1d85.tar.gz"],
-    strip_prefix = "pg-lean-201edce53ed1fc5c912a219cc187fdb21a5b1d85",
-    integrity = "sha256-XpJZOqOTuwBLCKAs7MmpDnsRzTZp3f39kwfR4iJ+VbA=",
+    urls = ["https://github.com/pb64-lean/pg-lean/archive/1fb600232f358251f1261ea315fbcbb9db533086.tar.gz"],
+    strip_prefix = "pg-lean-1fb600232f358251f1261ea315fbcbb9db533086",
+    integrity = "sha256-uOY7sHbKe6GWVsdbv2OGQp9rS2BTvQaW3qzsBxBW1kc=",
 )
 
 # The TLS dependency is pinned here because Bazel reads overrides from the root module.
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
-    urls = ["https://github.com/pb64-lean/tls13-lean/archive/8cf6e56b95b6804feed0d2c453c093ee623ec895.tar.gz"],
-    strip_prefix = "tls13-lean-8cf6e56b95b6804feed0d2c453c093ee623ec895",
-    integrity = "sha256-EQVkrho0BefZq1mJ2cajwfmXteKNPfBMoJwLa1wQO+0=",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0.tar.gz"],
+    strip_prefix = "tls13-lean-0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0",
+    integrity = "sha256-nDcnQ6pBtxPVM3OBnR0D76YA1uIoQozdz+IuwItGXzk=",
 )
 
 # Development-only Lean toolchain; consumers remain free to register theirs.
@@ -43,11 +43,11 @@ lean = use_extension(
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "//nix:toolchain.nix",
+    nix_file = "@rules_lean//nix:toolchain.nix",
     nix_file_deps = [
-        "//nix:default.nix",
-        "//nix:lean-overlay.nix",
-        "//nix:sources.json",
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
     ],
 )
 use_repo(lean, "lean4_toolchain")

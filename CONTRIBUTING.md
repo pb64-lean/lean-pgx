@@ -13,8 +13,8 @@ Security-sensitive reports belong in the private channel described in
 Clone `lean-pgx` and use a Linux or macOS POSIX host with Bazel directory
 runfiles enabled. Install Bazel or Bazelisk, Nix, and Bash. The root
 `MODULE.bazel` pins its Lean dependencies to public GitHub archives and
-registers the Nix-backed Lean 4.35.0 toolchain. For editor support, install
-the toolchain named by [`lean-toolchain`](lean-toolchain).
+registers the Nix-backed Lean 4.35.0 toolchain. For Lake builds and editor
+support, use Elan to install the toolchain named by [`lean-toolchain`](lean-toolchain).
 
 Run the authoritative checks from the repository root:
 
@@ -46,8 +46,7 @@ Git dependencies from `lake-manifest.json`. Bazel also checks code generation,
 transient PostgreSQL lifecycle, and compatibility fixtures.
 
 ```sh
-nix --extra-experimental-features nix-command shell \
-  --file ./nix/default.nix lean4_upstream_std --command lake build
+elan run "$(cat lean-toolchain)" lake build
 ```
 
 ## Change guidelines
