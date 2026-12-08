@@ -143,6 +143,12 @@ private def arrayExpr (values : Array String) : String :=
   -- Separate elements to keep the parser's column scans short.
   "#[" ++ String.intercalate ",\n    " values.toList ++ "]"
 
+private def inlineArrayExpr (values : Array String) : String :=
+  -- Keep arrays nested inside single-line record literals on one line so
+  -- Lean's layout-sensitive structure parser never mistakes a continuation
+  -- element for a following record field.
+  "#[" ++ String.intercalate ", " values.toList ++ "]"
+
 private def recordExpr (body : String) : String :=
   "{ " ++ body ++ " }"
 
@@ -209,7 +215,7 @@ private def indexKeyExpr (key : Pgx.IndexKey) : String :=
   recordExpr s!"schema := {stringLiteral key.schema}, name := {stringLiteral key.name}"
 
 private def routineKeyExpr (key : Pgx.RoutineKey) : String :=
-  recordExpr s!"schema := {stringLiteral key.schema}, name := {stringLiteral key.name}, inputTypes := {arrayExpr (key.inputTypes.map typeRefExpr)}"
+  recordExpr s!"schema := {stringLiteral key.schema}, name := {stringLiteral key.name}, inputTypes := {inlineArrayExpr (key.inputTypes.map typeRefExpr)}"
 
 private def compositeFieldExpr (field : Pgx.CompositeFieldIR) : String :=
   let collation := optionExpr (field.collation.map collationKeyExpr)
@@ -221,12 +227,12 @@ private def domainCheckDescExpr (check : Pgx.DomainConstraintIR) : String :=
 private def typeDescExpr (db : Pgx.DatabaseIR) (key : Pgx.TypeKey) : String :=
   match db.enum? key with
   | some value =>
-      let labels := arrayExpr (value.labels.map stringLiteral)
+      let labels := inlineArrayExpr (value.labels.map stringLiteral)
       recordExpr s!"key := {typeKeyExpr key}, enumLabels := {labels}"
   | none =>
       match db.domain? key with
       | some value =>
-          let checks := arrayExpr (value.localConstraints.map domainCheckDescExpr)
+          let checks := inlineArrayExpr (value.localConstraints.map domainCheckDescExpr)
           recordExpr s!"key := {typeKeyExpr key}, base := some ({typeRefExpr value.base}), notNull := {boolExpr value.notNull}, collationDeterministic := {boolExpr value.collationDeterministic}, domainCollation := {optionExpr (value.collation.map collationKeyExpr)}, domainChecks := {checks}"
       | none =>
           match db.array? key with
@@ -235,7 +241,7 @@ private def typeDescExpr (db : Pgx.DatabaseIR) (key : Pgx.TypeKey) : String :=
           | none =>
               match db.composite? key with
               | some value =>
-                  let fields := arrayExpr (value.fields.map compositeFieldExpr)
+                  let fields := inlineArrayExpr (value.fields.map compositeFieldExpr)
                   recordExpr s!"key := {typeKeyExpr key}, compositeFields := {fields}"
               | none =>
                   match db.range? key with
@@ -251,7 +257,7 @@ private def typeDescExpr (db : Pgx.DatabaseIR) (key : Pgx.TypeKey) : String :=
                       | none => recordExpr s!"key := {typeKeyExpr key}"
 
 private def sessionExpr (session : Pgx.SessionContract) : String :=
-  let searchPath := arrayExpr (session.searchPath.map stringLiteral)
+  let searchPath := inlineArrayExpr (session.searchPath.map stringLiteral)
   recordExpr s!"searchPath := {searchPath}, timezone := {stringLiteral session.timezone}, encoding := {stringLiteral session.encoding}, standardConformingStrings := {boolExpr session.standardConformingStrings}"
 
 private def staticColumnExpr (column : Pgx.RelationColumnIR) : String :=
@@ -265,7 +271,7 @@ private def relationKindExpr : Pgx.RelationKind → String
   | .foreignTable => "foreignTable"
 
 private def staticRelationExpr (relation : Pgx.RelationIR) : String :=
-  let columns := arrayExpr (relation.columns.map staticColumnExpr)
+  let columns := inlineArrayExpr (relation.columns.map staticColumnExpr)
   recordExpr s!"key := {relationKeyExpr relation.key}, kind := .{relationKindExpr relation.kind}, columns := {columns}"
 
 private def constraintKindExpr : Pgx.ConstraintKind → String
@@ -311,7 +317,7 @@ private def scalarKindExpr : Pgx.Constraint.ScalarKind → String
       "Pgx.Constraint.ScalarKind.enumeration (" ++ typeKeyExpr key ++ ")"
 
 private def scalarTypeExpr (ty : Pgx.Constraint.ScalarType) : String :=
-  recordExpr s!"declared := {typeRefExpr ty.declared}, base := {scalarKindExpr ty.base}, domains := {arrayExpr (ty.domains.map typeKeyExpr)}"
+  recordExpr s!"declared := {typeRefExpr ty.declared}, base := {scalarKindExpr ty.base}, domains := {inlineArrayExpr (ty.domains.map typeKeyExpr)}"
 
 private def literalExpr : Pgx.Constraint.Literal → String
   | .null => "Pgx.Constraint.Literal.null"
@@ -388,29 +394,29 @@ private def exclusionElementExpr (element : Pgx.ExclusionElementIR) : String :=
   recordExpr s!"key := {indexKeyElementExpr element.key}, operator := {operatorKeyExpr element.operator}"
 
 private def constraintExpr (constraint : Pgx.ConstraintIR) : String :=
-  let columns := arrayExpr (constraint.columns.map stringLiteral)
+  let columns := inlineArrayExpr (constraint.columns.map stringLiteral)
   let referencedRelation := optionExpr (constraint.referencedRelation.map relationKeyExpr)
-  let referencedColumns := arrayExpr (constraint.referencedColumns.map stringLiteral)
+  let referencedColumns := inlineArrayExpr (constraint.referencedColumns.map stringLiteral)
   let expression := optionExpr (constraint.expression.map stringLiteral)
   let localExpression := optionExpr (constraint.localExpression.map truthExprExpr)
   let parent := optionExpr (constraint.parent.map constraintKeyExpr)
   let supportingIndex := optionExpr (constraint.supportingIndex.map indexKeyExpr)
-  let deleteSetColumns := arrayExpr
+  let deleteSetColumns := inlineArrayExpr
     (constraint.foreignKeyDeleteSetColumns.map stringLiteral)
-  let pfOperators := arrayExpr
+  let pfOperators := inlineArrayExpr
     (constraint.referencedToReferencingOperators.map operatorKeyExpr)
-  let ppOperators := arrayExpr
+  let ppOperators := inlineArrayExpr
     (constraint.referencedEqualityOperators.map operatorKeyExpr)
-  let ffOperators := arrayExpr
+  let ffOperators := inlineArrayExpr
     (constraint.referencingEqualityOperators.map operatorKeyExpr)
-  let exclusionElements := arrayExpr
+  let exclusionElements := inlineArrayExpr
     (constraint.exclusionElements.map exclusionElementExpr)
   recordExpr s!"relation := {relationKeyExpr constraint.relation}, name := {stringLiteral constraint.name}, kind := .{constraintKindExpr constraint.kind}, columns := {columns}, referencedRelation := {referencedRelation}, referencedColumns := {referencedColumns}, expression := {expression}, localExpression := {localExpression}, enforced := {boolExpr constraint.enforced}, validated := {boolExpr constraint.validated}, deferrable := {boolExpr constraint.deferrable}, initiallyDeferred := {boolExpr constraint.initiallyDeferred}, parent := {parent}, isLocal := {boolExpr constraint.isLocal}, inheritanceCount := {constraint.inheritanceCount}, noInherit := {boolExpr constraint.noInherit}, period := {boolExpr constraint.period}, supportingIndex := {supportingIndex}, uniqueNullPolicy := .{uniqueNullPolicyExpr constraint.uniqueNullPolicy}, foreignKeyMatch := .{foreignKeyMatchExpr constraint.foreignKeyMatch}, foreignKeyOnUpdate := .{foreignKeyActionExpr constraint.foreignKeyOnUpdate}, foreignKeyOnDelete := .{foreignKeyActionExpr constraint.foreignKeyOnDelete}, foreignKeyDeleteSetColumns := {deleteSetColumns}, referencedToReferencingOperators := {pfOperators}, referencedEqualityOperators := {ppOperators}, referencingEqualityOperators := {ffOperators}, exclusionElements := {exclusionElements}"
 
 private def indexExpr (index : Pgx.IndexIR) : String :=
-  let columns := arrayExpr (index.columns.map stringLiteral)
-  let keyElements := arrayExpr (index.keyElements.map indexKeyElementExpr)
-  let includedColumns := arrayExpr (index.includedColumns.map stringLiteral)
+  let columns := inlineArrayExpr (index.columns.map stringLiteral)
+  let keyElements := inlineArrayExpr (index.keyElements.map indexKeyElementExpr)
+  let includedColumns := inlineArrayExpr (index.includedColumns.map stringLiteral)
   let accessMethod := optionExpr (index.accessMethod.map stringLiteral)
   let predicate := optionExpr (index.predicate.map stringLiteral)
   let expression := optionExpr (index.expression.map stringLiteral)
@@ -446,10 +452,10 @@ private def routineResultExpr (column : Pgx.RoutineResultColumnIR) : String :=
 
 private def routineExpr (routine : Pgx.RoutineIR) : String :=
   let returnType := optionExpr (routine.returnType.map typeRefExpr)
-  recordExpr s!"key := {routineKeyExpr routine.key}, kind := .{routineKindExpr routine.kind}, args := {arrayExpr (routine.args.map routineArgExpr)}, returnsSet := {boolExpr routine.returnsSet}, returnType := {returnType}, resultColumns := {arrayExpr (routine.resultColumns.map routineResultExpr)}, dynamicRecord := {boolExpr routine.dynamicRecord}, strict := {boolExpr routine.strict}, volatility := {stringLiteral routine.volatility}, parallel := {stringLiteral routine.parallel}, securityDefiner := {boolExpr routine.securityDefiner}"
+  recordExpr s!"key := {routineKeyExpr routine.key}, kind := .{routineKindExpr routine.kind}, args := {inlineArrayExpr (routine.args.map routineArgExpr)}, returnsSet := {boolExpr routine.returnsSet}, returnType := {returnType}, resultColumns := {inlineArrayExpr (routine.resultColumns.map routineResultExpr)}, dynamicRecord := {boolExpr routine.dynamicRecord}, strict := {boolExpr routine.strict}, volatility := {stringLiteral routine.volatility}, parallel := {stringLiteral routine.parallel}, securityDefiner := {boolExpr routine.securityDefiner}"
 
 private def extensionCodecPackageExpr (package : Pgx.ExtensionCodecPackageIR) : String :=
-  recordExpr s!"extension := {stringLiteral package.extension}, version := {stringLiteral package.version}, importModule := {stringLiteral package.importModule}, types := {arrayExpr (package.types.map typeKeyExpr)}"
+  recordExpr s!"extension := {stringLiteral package.extension}, version := {stringLiteral package.version}, importModule := {stringLiteral package.importModule}, types := {inlineArrayExpr (package.types.map typeKeyExpr)}"
 
 private def paramSpecExpr (param : Pgx.ParamIR) : String :=
   recordExpr s!"name := {stringLiteral param.name}, ty := {typeRefExpr param.ty}, nullable := {boolExpr param.nullable}"
