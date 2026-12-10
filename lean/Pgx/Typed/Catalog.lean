@@ -257,7 +257,7 @@ private def domainCheckCatalogSql : String :=
   "ORDER BY ns.nspname, t.typname, c.conname"
 
 private def compositeCatalogSql : String :=
-  "SELECT ns.nspname, t.typname, a.attname, a.attnum::text, " ++
+  "SELECT ns.nspname, t.typname, a.attname, (ROW_NUMBER() OVER (PARTITION BY t.oid ORDER BY a.attnum))::text, " ++
   "fns.nspname, ft.typname, " ++ kindSql "ft" ++ ", " ++
   "CASE WHEN a.atttypmod = -1 THEN NULL ELSE a.atttypmod::text END, " ++
   "cns.nspname, coll.collname " ++
@@ -1787,13 +1787,18 @@ private def checkColumns (relation : StaticRelationDesc) (actual : LiveRelation)
     throw (drift s!"column count drift for {relation.key}: expected \
       {relation.columns.size}, received {actual.columns.size}")
   let mut resolved : Array ResolvedColumn := #[]
+  let mut logicalOrdinal : Nat := 1
+  let mut prevAttnum : Nat := 0
   for (expected, found) in relation.columns.zip actual.columns do
     unless expected.name == found.name do
       throw (drift s!"column name drift for {relation.key} at ordinal \
         {expected.ordinal}: expected {expected.name}, received {found.name}")
-    unless expected.ordinal == found.attnum.toNat do
+    unless expected.ordinal == logicalOrdinal do
       throw (drift s!"column ordinal drift for {relation.key}.{expected.name}: expected \
-        {expected.ordinal}, received {found.attnum}")
+        {expected.ordinal}, received {logicalOrdinal}")
+    unless prevAttnum < found.attnum.toNat do
+      throw (drift s!"column attnum ordering drift for {relation.key}.{expected.name}: \
+        received {found.attnum} after {prevAttnum}")
     unless expected.ty == found.ty do
       throw (drift s!"column type drift for {relation.key}.{expected.name}: expected \
         {repr expected.ty}, received {repr found.ty}")
@@ -1805,6 +1810,8 @@ private def checkColumns (relation : StaticRelationDesc) (actual : LiveRelation)
     unless canonicalCollation expected.collation == canonicalCollation found.collation do
       throw (drift s!"column collation identity drift for {relation.key}.{expected.name}")
     resolved := resolved.push { expected, attnum := found.attnum }
+    logicalOrdinal := logicalOrdinal + 1
+    prevAttnum := found.attnum.toNat
   pure resolved
 
 private def checkRelations (db : DatabaseDesc) (live : Array LiveRelation) :
@@ -1832,9 +1839,9 @@ def relationObservation (actual : LiveRelation) : CatalogContract.RelationObserv
   descriptor := {
     key := actual.key
     kind := actual.kind
-    columns := actual.columns.map fun column => {
+    columns := actual.columns.mapIdx fun idx column => {
       name := column.name
-      ordinal := column.attnum.toNat
+      ordinal := idx + 1
       ty := column.ty
       nullable := column.nullable
       collationDeterministic := column.collationDeterministic

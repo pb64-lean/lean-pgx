@@ -101,8 +101,8 @@ instance (observed : Observation) (resolved : ResolvedType) :
 
 @[expose] def RelationResolution (observed : Observation) (resolved : ResolvedRelation) : Prop :=
   resolved.columns.map (·.expected) = resolved.expected.columns ∧
-  resolved.columns.map (fun column => column.attnum.toNat) =
-    resolved.expected.columns.map (·.ordinal) ∧
+  Every resolved.columns (fun column => 0 < column.attnum.toNat) ∧
+  (resolved.columns.toList.map (·.attnum.toNat)).Pairwise (· < ·) ∧
   (candidates (·.descriptor.key) resolved.expected.key observed.relations).map
       (fun value => (canonicalRelation value.descriptor, value.oid, value.attnums)) =
     #[(canonicalRelation resolved.expected, resolved.oid, resolved.columns.map (·.attnum))]

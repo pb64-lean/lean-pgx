@@ -781,7 +781,7 @@ private def loadArrays (schemas : Array String) (types : Array CatalogType) :
   pure arrays
 
 private def compositeCatalogSql : String :=
-  "SELECT t.oid::text, a.attname, a.attnum::text, a.atttypid::text, " ++
+  "SELECT t.oid::text, a.attname, (ROW_NUMBER() OVER (PARTITION BY t.oid ORDER BY a.attnum))::text, a.atttypid::text, " ++
   "CASE WHEN a.atttypmod = -1 THEN NULL ELSE a.atttypmod::text END, " ++
   "cns.nspname, coll.collname " ++
   "FROM pg_catalog.pg_type AS t " ++
@@ -1275,7 +1275,7 @@ private def loadRelations (conn : Pg.Connection) (schemas : Array String)
           let ty ← typeRefByOid types "read pg_attribute" typeOid typmod
           pure (relationOid, attnum, {
             name
-            ordinal := attnum.toNat
+            ordinal := 0
             ty
             nullable := !(attributeNotNull || domainNotNull)
             identity
@@ -1291,9 +1291,10 @@ private def loadRelations (conn : Pg.Connection) (schemas : Array String)
           | none => pure () -- A relation outside the configured schemas.
           | some index =>
             let relation := relations[index]!
+            let logicalColumn := { column with ordinal := relation.ir.columns.size + 1 }
             relations := relations.set! index {
               relation with
-              ir := { relation.ir with columns := relation.ir.columns.push column }
+              ir := { relation.ir with columns := relation.ir.columns.push logicalColumn }
               attnums := relation.attnums.push attnum
               attributeNotNull := relation.attributeNotNull.push attributeNotNull
             }

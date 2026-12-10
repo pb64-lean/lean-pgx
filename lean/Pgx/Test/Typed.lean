@@ -479,6 +479,26 @@ private def catalogContractTests (catalog : ResolvedCatalog database) : IO Unit 
   assert! isSchemaDrift (CatalogContract.certify database { observed with
     relations := #[{ descriptor := users, oid := 90001, attnums := #[2, 1] }]
   } catalog)
+  -- Tables with dropped columns retain gaps in physical `pg_attribute.attnum`
+  -- while keeping dense 1..N logical ordinals.
+  let droppedGapCatalog ← match ResolvedCatalog.create database
+      #[{ expected := int4Desc, oid := 23 }, { expected := textDesc, oid := 25 }]
+      #[{
+        expected := users
+        oid := 90001
+        columns := #[
+          { expected := idColumn, attnum := 1 },
+          { expected := emailColumn, attnum := 3 }
+        ]
+      }] with
+    | .ok value => pure value
+    | .error err => throw (IO.userError s!"expected dropped-column catalog: {err}")
+  assert! (CatalogContract.certify database { observed with
+    relations := #[{ descriptor := users, oid := 90001, attnums := #[1, 3] }]
+  } droppedGapCatalog).isOk
+  assert! isSchemaDrift (CatalogContract.certify database { observed with
+    relations := #[{ descriptor := users, oid := 90001, attnums := #[1, 2] }]
+  } droppedGapCatalog)
   assert! isSchemaDrift (CatalogContract.certify database { observed with
     relations := #[{
       descriptor := { users with columns := #[emailColumn, idColumn] }
