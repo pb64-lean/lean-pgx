@@ -3595,11 +3595,13 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
       ["decodePreparedSpanRowPreferred_eq_core"] ++ spanRowArguments ++ ["hFormats"]
     let preferredIndices := (Array.range cachedSpanColumns.size).filter fun index =>
       cachedSpanColumns[index]!.preferredFormat.isSome
-    let preferredFormatConditions := preferredIndices.map fun index =>
+    let preferredFormatChecks := preferredIndices.map fun index =>
       let format := cachedSpanColumns[index]!.preferredFormat.get!
-      s!"format{index} = {format}"
+      s!"format{index} == {format}"
+    let preferredFormatBool :=
+      String.intercalate " && " preferredFormatChecks.toList
     let preferredFormatCondition :=
-      String.intercalate " ∧ " preferredFormatConditions.toList
+      s!"({preferredFormatBool}) = true"
     lines := lines ++ [
       "",
       "@[inline] private def decodePreparedSpanRowCore",
@@ -3682,8 +3684,18 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
         s!"    {preferredRowCall} = {coreCall} := by"
       ]
       let formatHypotheses := preferredIndices.map fun index => s!"hFormat{index}"
-      if preferredIndices.size > 1 then
+      if preferredIndices.size == 1 then
         lines := lines ++ [
+          "  simp only [beq_iff_eq] at hFormats"
+        ]
+      else if preferredIndices.size == 2 then
+        lines := lines ++ [
+          "  simp only [Bool.and_eq_true, beq_iff_eq] at hFormats",
+          "  rcases hFormats with ⟨" ++ String.intercalate ", " formatHypotheses.toList ++ "⟩"
+        ]
+      else
+        lines := lines ++ [
+          "  simp only [Bool.and_eq_true, beq_iff_eq, and_assoc] at hFormats",
           "  rcases hFormats with ⟨" ++ String.intercalate ", " formatHypotheses.toList ++ "⟩"
         ]
       for index in preferredIndices do
@@ -3734,7 +3746,7 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
         lines := lines ++ ["    " ++ binding]
     if !preferredIndices.isEmpty then
       lines := lines ++ [
-        s!"    if hFormats : {preferredFormatCondition} then",
+        s!"    if {preferredFormatBool} then",
         "      rows.mapM fun values =>",
         s!"        if hValues : values.size = {query.columns.size} then",
         "          " ++ preferredRowCall,
@@ -3782,14 +3794,14 @@ private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
           lines := lines ++ ["    " ++ binding]
       lines := lines ++ [
         s!"    by_cases hFormats : {preferredFormatCondition}",
-        "    · rw [dif_pos hFormats]",
+        "    · rw [ite_eq_left_of_eq_true _ _ (eq_true hFormats)]",
         "      apply congrArg (fun decode => rows.mapM decode)",
         "      funext values",
         s!"      by_cases hValues : values.size = {query.columns.size}",
         "      · simp only [decodePreparedSpanRow, hColumns, hValues]",
         "        exact " ++ preferredRowEqualityCall,
         "      · simp [hValues]",
-        "    · rw [dif_neg hFormats]",
+        "    · rw [ite_eq_right_of_eq_false _ _ (eq_false hFormats)]",
         "      apply congrArg (fun decode => rows.mapM decode)",
         "      funext values",
         s!"      by_cases hValues : values.size = {query.columns.size} <;>",

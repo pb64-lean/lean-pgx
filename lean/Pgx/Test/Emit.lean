@@ -965,7 +965,7 @@ def main : IO UInt32 := do
   assert! listUsers.contents.contains
     "Pgx.Typed.decodePlannedSpan AppDb.Types.AppUserStatus.codec resolve resolved2 format2 values 2"
   assert! listUsers.contents.contains
-    "if hFormats : format0 = 1 ∧ format1 = 0 then"
+    "if format0 == 1 && format1 == 0 then"
   let some countUsers := sources.findModule? "AppDb.Queries.CountUsers"
     | throw (IO.userError "missing generated CountUsers module")
   assert! countUsers.contents.contains "resultFormats := #[1]"
@@ -1024,23 +1024,23 @@ def main : IO UInt32 := do
   assert! mixedFormats.contents.contains
     "decodePlannedBuiltinBinarySpanAt typeOid0 values 0 (by omega)"
   assert! mixedFormats.contents.contains
-    "if hFormats : format0 = 1 then"
+    "if format0 == 1 then"
   assert! !(mixedFormats.contents.contains
-    "if hFormats : format0 = 1 ∧ format1 = 0 then")
+    "if format0 == 1 && format1 == 0 then")
   assert! mixedFormats.contents.contains
     "decodePreparedSpanRowCore resolve typeOid0 format0 resolved1 format1 values hValues"
   let some allTextFormats := binaryFormatSources.findModule?
       "AppDb.Queries.AllTextFormats"
     | throw (IO.userError "missing generated AllTextFormats module")
   assert! allTextFormats.contents.contains "resultFormats := #[]"
-  assert! allTextFormats.contents.contains "if hFormats : format0 = 0 then"
+  assert! allTextFormats.contents.contains "if format0 == 0 then"
   assert! allTextFormats.contents.contains
     "decodePlannedBuiltinTextSpanAt typeOid0 values 0 (by omega)"
   let some allBinaryFormats := binaryFormatSources.findModule?
       "AppDb.Queries.AllBinaryFormats"
     | throw (IO.userError "missing generated AllBinaryFormats module")
   assert! allBinaryFormats.contents.contains "resultFormats := #[1]"
-  assert! allBinaryFormats.contents.contains "if hFormats : format0 = 1 then"
+  assert! allBinaryFormats.contents.contains "if format0 == 1 then"
   assert! allBinaryFormats.contents.contains
     "decodePlannedBuiltinBinarySpanAt typeOid0 values 0 (by omega)"
 
