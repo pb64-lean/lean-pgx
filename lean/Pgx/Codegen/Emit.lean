@@ -1,6 +1,7 @@
 import Pgx.Codegen.ConstraintParser
 import Pgx.Codegen.Identifier
 import Pgx.Codegen.Projection
+import Pgx.Codegen.Sql
 import Pgx.Constraint.Semantics
 import Pgx.TypeMapping
 import Pgx.Typed
@@ -127,6 +128,7 @@ private structure TypeUse where
   leanType : String
   codec : Option String := none
   binaryParamConstructor : Option String := none
+  isFloat4 : Bool := false
   resultFormat : UInt16 := 0
   deriving Inhabited
 
@@ -885,6 +887,8 @@ private def validateIR (db : Pgx.DatabaseIR) : Except CodegenError Unit := do
   for query in db.queries do
     if query.name.trimAscii.toString.isEmpty then
       throw (.malformedIR "query" "generated Lean name is empty")
+    unless hasSqlToken query.sql do
+      throw (.malformedIR s!"query {query.name}" "SQL source is empty")
     if let some name := firstDuplicate? (query.params.map (·.name)) then
       throw (.malformedIR s!"query {query.name}" s!"duplicate parameter name {repr name}")
     if let some name := firstDuplicate? (query.columns.map (·.name)) then
@@ -954,6 +958,7 @@ private def resolveTypeUse (plan : NamingPlan) (db : Pgx.DatabaseIR)
       | some value => pure {
           leanType := value.leanType
           binaryParamConstructor := value.binaryParamConstructor
+          isFloat4 := value.key.name == "float4"
           resultFormat := value.resultFormat
         }
       | none =>
@@ -2272,23 +2277,24 @@ private def emitValidator (dataType publicType : String)
 
 private def rawEncodeBody (use : TypeUse) : List String :=
   match use.codec with
-  | some codec => [s!"  {codec}.encode resolve resolved value"]
-  | none => [
-      "  let _ := resolved",
-      "  pure {",
-      s!"    format := Pg.PgEncode.format {use.leanType}",
-      "    value := Pg.PgEncode.encode value",
-      "  }"
-    ]
+  | some codec => [s!"  Pgx.Typed.encodePlanned {codec} resolve resolved value"]
+  | none =>
+      let arg :=
+        if use.isFloat4 then "(← Pgx.Typed.float4ComponentText value)"
+        else if use.leanType == "Float" then "(Pgx.Typed.floatComponentText value)"
+        else "value"
+      ["  let _ := resolved", s!"  Pgx.Typed.encodePlannedBuiltin {arg}"]
 
 private def rawDecodeBody (use : TypeUse) : List String :=
   match use.codec with
-  | some codec => [s!"  {codec}.decode resolve resolved format value"]
-  | none => [
-      s!"  match Pg.decodeValue (α := {use.leanType}) resolved.oid format value with",
-      "  | .ok decoded => pure decoded",
-      "  | .error message => throw (.decode message)"
-    ]
+  | some codec => [s!"  Pgx.Typed.decodePlanned {codec} resolve resolved format value"]
+  | none =>
+      let text := if use.leanType == "Float" then [
+        "  if format == 0 then",
+        "    let text ← Pgx.Typed.decodePlannedBuiltin (α := String) resolved.oid format value",
+        "    return ← Pgx.Typed.decodeFloatComponentText resolved text"
+      ] else []
+      text ++ ["  Pgx.Typed.decodePlannedBuiltin resolved.oid format value"]
 
 private def componentEncodeBody (ref : Pgx.TypeRef) (use : TypeUse) : List String :=
   match use.codec with
@@ -2298,6 +2304,10 @@ private def componentEncodeBody (ref : Pgx.TypeRef) (use : TypeUse) : List Strin
       if ref.key.schema == "pg_catalog" && ref.key.name == "bytea" then
         ["  let _ := resolve",
           s!"  pure ({stringLiteral "\\x"} ++ Pg.Crypto.toHexLower value)"]
+      else if use.isFloat4 then
+        ["  let _ := resolve", "  Pgx.Typed.float4ComponentText value"]
+      else if use.leanType == "Float" then
+        ["  let _ := resolve", "  pure (Pgx.Typed.floatComponentText value)"]
       else
         ["  let _ := resolve", "  Pgx.Typed.encodeBuiltinText value"]
 
@@ -2307,7 +2317,8 @@ private def componentDecodeTextBody (ref : Pgx.TypeRef) (use : TypeUse) : List S
       [s!"  {codec}.decodeText resolve ({typeRefExpr ref}) value"]
   | none => [
       s!"  let resolved ← resolve ({typeKeyExpr ref.key})",
-      s!"  Pgx.Typed.decodeBuiltinText (α := {use.leanType}) resolved value"
+      if use.leanType == "Float" then "  Pgx.Typed.decodeFloatComponentText resolved value"
+      else s!"  Pgx.Typed.decodeBuiltinText (α := {use.leanType}) resolved value"
     ]
 
 private def componentDecodeBinaryBody (ref : Pgx.TypeRef) (use : TypeUse) : List String :=
@@ -3190,6 +3201,17 @@ private def emitConstraints (plan : NamingPlan) (db : Pgx.DatabaseIR) :
 private def codecExpr (use : TypeUse) (nullable : Bool) : Option String :=
   use.codec.map fun codec => if nullable then s!"({codec}).option" else codec
 
+private def builtinParamExpr (use : TypeUse) (nullable : Bool) (value : String) : String :=
+  let value :=
+    if !use.isFloat4 then value
+    else if nullable then s!"(← {value}.mapM Pgx.Typed.narrowFloat4)"
+    else s!"(← Pgx.Typed.narrowFloat4 {value})"
+  match use.binaryParamConstructor with
+  | none => value
+  | some constructor =>
+      if nullable then s!"Option.map {constructor} {value}"
+      else s!"{constructor} {value}"
+
 private def encodeValueExpr (plan : NamingPlan) (db : Pgx.DatabaseIR)
     (ref : Pgx.TypeRef) (nullable : Bool) (value : String) : Except CodegenError String := do
   let use ← resolveTypeUse plan db ref.key
@@ -3197,17 +3219,13 @@ private def encodeValueExpr (plan : NamingPlan) (db : Pgx.DatabaseIR)
   | some codec =>
       pure s!"Pgx.Typed.encodeResolved {codec} catalog ({typeRefExpr ref}) {value}"
   | none =>
-      let encodedValue := match use.binaryParamConstructor with
-        | none => value
-        | some constructor =>
-            if nullable then s!"Option.map {constructor} {value}"
-            else s!"{constructor} {value}"
+      let encodedValue := builtinParamExpr use nullable value
       pure s!"Pgx.Typed.encodeBuiltin catalog ({typeRefExpr ref}) ({encodedValue})"
 
 private structure PlannedParamEncoding where
   valueExpr : String
   /-- `none` means `valueExpr` can fail and yields an `EncodedValue` that must
-  be bound before its fields are used.  Built-ins instead provide their
+  be bound before its fields are used.  Infallible built-ins provide their
   compile-time format directly and `valueExpr` is the final wire value. -/
   directFormatExpr : Option String := none
 
@@ -3221,11 +3239,9 @@ private def plannedParamEncoding (plan : NamingPlan) (db : Pgx.DatabaseIR)
         valueExpr := s!"Pgx.Typed.encodePlanned {codec} resolve {resolved} {value}"
       }
   | none =>
-      let encodedValue := match use.binaryParamConstructor with
-        | none => value
-        | some constructor =>
-            if nullable then s!"Option.map {constructor} {value}"
-            else s!"{constructor} {value}"
+      let encodedValue := builtinParamExpr use nullable value
+      if use.isFloat4 then
+        return { valueExpr := s!"Pgx.Typed.encodePlannedBuiltin ({encodedValue})" }
       pure {
         valueExpr := s!"Pg.PgEncode.encode ({encodedValue})"
         directFormatExpr := some s!"Pgx.Typed.plannedBuiltinFormat ({encodedValue})"
@@ -3403,7 +3419,7 @@ private def cardinalityRunner : Pgx.Cardinality → String
 private def emitQuery (plan : NamingPlan) (db : Pgx.DatabaseIR)
     (named : NamedQuery) : Except CodegenError String := do
   let query := named.query
-  let cacheKey := Pgx.Typed.queryCacheKey db.contractHash query.sqlHash query.sql
+  let cacheKey := Pgx.Typed.queryCacheKey db.contractHash query.sqlHash query.sql query.name
   let resultFormats := compactResultFormats <|
     ← query.columns.mapM fun column => resultFormat plan db column.ty
   let paramNames := allocatedNames (query.params.map (·.name)) "param"

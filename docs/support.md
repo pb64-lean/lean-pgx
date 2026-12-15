@@ -47,6 +47,7 @@ Queries are not accepted from dynamic strings, query builders, or runtime
 catalog discovery. Parameter names/nullability and result cardinality come
 from the manifest; they are not PostgreSQL proofs. Result nullability is
 conservative and widens to `Option` whenever non-null cannot be established.
+Files containing only whitespace, comments, or semicolons fail generation.
 
 ## Lean value mapping
 
@@ -67,6 +68,11 @@ Built-in mappings:
 | `timestamptz` | `Std.Time.Timestamp` |
 | `numeric` | `Pg.PgNumeric` |
 | `interval` | `Pg.PgInterval` |
+
+Generated scalar `float4` and `float8` parameters and results use PostgreSQL's
+binary format. A `float4` parameter rounds to single precision, and its result
+widens back to Lean's `Float`. A `float8` retains double precision. When a
+domain or container needs text, the encoder uses the exact decimal value.
 
 Also supported:
 
@@ -137,19 +143,25 @@ in nullable results. A same-row table check propagates only when every column
 identity it references is projected directly and generic-plan analysis proves
 one non-outer occurrence of that relation. Self-join ambiguity, outer-join
 synthetic nulls, expressions, or incomplete provenance prevent propagation.
+Plans with grouping sets (`ROLLUP`, `CUBE`, or `GROUPING SETS`) can produce
+NULL subtotal keys even for `NOT NULL` columns. Their results use `Option`
+and do not inherit same-row checks.
 
 ## Runtime checks
 
-Attachment:
+Generation and attachment install and verify the configured search path,
+timezone, UTF-8 client encoding and string-literal mode. They also set and
+verify `DateStyle = ISO, MDY`, `IntervalStyle = postgres`, `bytea_output = hex`,
+and `extra_float_digits = 1`. The last setting preserves precision in text
+results such as arrays of floats. Both reject a connection with an active temporary
+namespace because temporary objects can shadow the configured schemas.
+Use a fresh physical connection if the session has created temporary objects.
 
-- installs `search_path`, UTC timezone, UTF-8 client encoding, and standard
-  conforming string settings;
-- checks the server major and generated session contract;
-- resolves symbolic types and relations to local OIDs;
-- verifies schemas, relations, columns, domains, composites, arrays, ranges,
-  multiranges, constraints, semantic indexes, views, routines, required
-  extensions, and codec-package provenance; and
-- returns `CheckedConnection database` only after those checks succeed.
+Attachment also checks the server major and resolves symbolic types and
+relations to local OIDs. It verifies schemas, relations, columns, domains,
+composites, arrays, ranges, multiranges, constraints, semantic indexes,
+views, routines, required extensions, and codec-package provenance. It
+returns `CheckedConnection database` only after these checks succeed.
 
 On first use, each generated query prepares a deterministic named statement,
 supplies resolved parameter OIDs, and verifies parameter/result descriptors.
@@ -164,13 +176,13 @@ Cardinality behavior:
 | `zeroOrOne` | `Option Row`, otherwise a cardinality error |
 | `many` | buffered `Array Row` |
 
-`execute` preserves PostgreSQL's command tag, but does not infer an affected-row
-count contract from it. Ordinary performance-only indexes do not block
+`execute` rejects an `EMPTY` completion and preserves PostgreSQL's command tag
+without inferring an affected-row count. Ordinary performance-only indexes do not block
 attachment. Semantic unique, primary-key, and exclusion indexes do.
 
 Attachment assumes checked schema objects do not change while its catalog
-checks run. A checked capability can also be invalidated by changing its raw
-connection's session settings or prepared statements.
+checks run. Creating temporary objects or changing the raw connection's
+session settings or prepared statements can invalidate a checked capability.
 
 ## Relational logic
 

@@ -25,6 +25,7 @@ pg_query_set(
     srcs = [
         "queries/create_user.sql",
         "queries/call_type_sample_tvf.sql",
+        "queries/echo_floats.sql",
         "queries/find_user_by_email.sql",
         "queries/get_user_by_id.sql",
         "queries/list_users.sql",
@@ -34,6 +35,7 @@ pg_query_set(
         "queries/mix_user_rows.sql",
         "queries/prepare_retry.sql",
         "queries/put_type_sample.sql",
+        "queries/rollup_users.sql",
     ],
     manifest = "queries/queries.json",
 )
@@ -93,6 +95,7 @@ lean_binary(
     srcs = ["RuntimeTest.lean"],
     deps = [
         ":app_db",
+        "//lean/Pgx:cli",
         "@pg_lean//:pg_lean",
     ],
 )
@@ -101,6 +104,7 @@ pg_live_test(
     name = "runtime_test",
     database = ":app_db",
     runner = ":runtime_test_bin",
+    url_stdin = True,
 )
 
 pg_live_test(
@@ -108,4 +112,5 @@ pg_live_test(
     database = ":app_db",
     major = 17,
     runner = ":runtime_test_bin",
+    url_stdin = True,
 )

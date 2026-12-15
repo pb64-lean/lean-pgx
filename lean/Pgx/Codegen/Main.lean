@@ -1,3 +1,4 @@
+import Pgx.Cli
 import Pgx.Codegen.Emit
 import Pgx.Codegen.Manifest
 import Pgx.Codegen.Probe
@@ -118,7 +119,7 @@ private def parseArgs : List String → Options → Except String Options
       }
   | "--query-out" :: value :: rest, options => do
       parseArgs rest { options with queryOuts := options.queryOuts.push (← splitPair value) }
-  | option :: _, _ => throw s!"unknown or incomplete code-generation option {repr option}"
+  | _ :: _, _ => throw "unknown or incomplete code-generation option"
 
 private def required (name : String) : Option α → Except String α
   | some value => pure value
@@ -135,7 +136,6 @@ private def sortedNats (values : Array Nat) : Array Nat :=
   values.toList.mergeSort (· < ·) |>.toArray
 
 private def validateOptions (options : Options) : Except String Unit := do
-  let _ ← required "--url" options.url
   let _ ← required "--module-prefix" options.modulePrefix
   let canonicalMajor ← required "--canonical-major" options.canonicalMajor
   if canonicalMajor == 0 then throw "--canonical-major must be positive"
@@ -225,16 +225,10 @@ private def replayMigrations (conn : Pg.Connection) (paths : Array String) :
     | .error error => return .error error
   pure (.ok ())
 
-private def probe (options : Options) (loaded : LoadedInput) :
-    Async (Except String Pgx.DatabaseIR) := do
-  let url ← match required "--url" options.url with
-    | .ok value => pure value
-    | .error error => return .error error
-  let config ← match Pg.ConnectConfig.parseUri url with
-    | .ok value => pure value
-    | .error error => return .error s!"invalid PostgreSQL URL: {error}"
-  let conn ← Pg.connect config
-  let result ← match ← replayMigrations conn options.migrations with
+private def probe (config : Pg.ConnectConfig) (options : Options) (loaded : LoadedInput) :
+    Async (Except String Pgx.DatabaseIR) :=
+  Pgx.Cli.withConnection config fun conn => do
+    match ← replayMigrations conn options.migrations with
     | .error error => pure (.error error)
     | .ok () =>
       let probeConfig : Probe.Config := {
@@ -253,8 +247,6 @@ private def probe (options : Options) (loaded : LoadedInput) :
       match ← Probe.probeDatabase conn probeConfig with
       | .ok database => pure (.ok database)
       | .error error => pure (.error (toString error))
-  Pg.Connection.close conn
-  pure result
 
 private def writeText (path contents : String) : IO Unit := do
   let file := System.FilePath.mk path
@@ -325,13 +317,15 @@ private def generate (args : List String) : Async (Except String Unit) := do
   let options ← match parseArgs args {} with
     | .ok value => pure value
     | .error error => return .error error
+  let url ← IO.ofExcept (required "--url" options.url)
+  let config ← Pgx.Cli.readConfig url
   match validateOptions options with
   | .error error => return .error error
   | .ok () => pure ()
   let loaded ← match ← loadInputs options with
     | .ok value => pure value
     | .error error => return .error error
-  let database ← match ← probe options loaded with
+  let database ← match ← probe config options loaded with
     | .ok value => pure value
     | .error error => return .error error
   let canonicalMajor ← match required "--canonical-major" options.canonicalMajor with

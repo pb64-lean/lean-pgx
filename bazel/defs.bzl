@@ -180,7 +180,7 @@ PG_ISREADY="$(pgx_absolute "$3")"
 PG_CTL="$(pgx_absolute "$4")"
 SOCAT="$(pgx_absolute "$5")"
 MKTEMP="$(pgx_absolute "$6")"
-MKDIR="$(pgx_absolute "$7")"
+COREUTILS="$(pgx_absolute "$7")"
 RM="$(pgx_absolute "$8")"
 SLEEP="$(pgx_absolute "$9")"
 GENERATOR="$(pgx_absolute "${10}")"
@@ -268,10 +268,19 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-"$MKDIR" -p "$PGX_SOCKET"
-
+# socat reaches PostgreSQL as a Unix-socket client, so local connections
+# must require SCRAM too. Use the pinned coreutils multicall binary.
+set +x
+PGX_PASSWORD="$("$COREUTILS" --coreutils-prog=od -An -v -N32 -tx1 /dev/urandom)"
+PGX_PASSWORD="${PGX_PASSWORD//[[:space:]]/}"
+if [[ ! "$PGX_PASSWORD" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "could not generate a PostgreSQL fixture password" >&2
+  exit 1
+fi
+(umask 077; printf '%s\n' "$PGX_PASSWORD" >"$PGX_WORK/pwfile")
 TZ=UTC "$INITDB" -D "$PGX_DATA" --no-locale --encoding=UTF8 \
-  --auth=trust --username=postgres >"$PGX_LOG" 2>&1
+  --auth=scram-sha-256 --username=postgres --pwfile="$PGX_WORK/pwfile" >"$PGX_LOG" 2>&1
+"$RM" -- "$PGX_WORK/pwfile"
 
 PGX_DB_PORT=5432
 TZ=UTC "$POSTGRES" -D "$PGX_DATA" \
@@ -286,7 +295,7 @@ while [ "$PGX_ATTEMPT" -lt 600 ]; do
   if ! kill -0 "$PGX_POSTGRES_PID" 2>/dev/null; then
     break
   fi
-  if "$PG_ISREADY" -q -h "$PGX_SOCKET" -p "$PGX_DB_PORT" -U postgres; then
+  if PGPASSWORD="$PGX_PASSWORD" "$PG_ISREADY" -q -h "$PGX_SOCKET" -p "$PGX_DB_PORT" -U postgres; then
     PGX_DB_READY=1
     break
   fi
@@ -315,7 +324,7 @@ while [ "$PGX_ATTEMPT" -lt 25 ]; do
     if ! kill -0 "$PGX_SOCAT_PID" 2>/dev/null; then
       break
     fi
-    if "$PG_ISREADY" -q -h 127.0.0.1 -p "$PGX_PORT" -U postgres; then
+    if PGPASSWORD="$PGX_PASSWORD" "$PG_ISREADY" -q -h 127.0.0.1 -p "$PGX_PORT" -U postgres; then
       PGX_BRIDGE_READY=1
       break
     fi
@@ -341,8 +350,13 @@ if [ -z "$PGX_BRIDGE_READY" ]; then
   exit 1
 fi
 
-PGX_URL="postgres://postgres@127.0.0.1:$PGX_PORT/postgres?sslmode=disable"
-"$GENERATOR" --url "$PGX_URL" "$@"
+PGX_URL="postgres://postgres:$PGX_PASSWORD@127.0.0.1:$PGX_PORT/postgres?sslmode=disable"
+if [ "${PGX_URL_STDIN:-1}" = 1 ]; then
+  "$GENERATOR" --url - "$@" <<<"$PGX_URL"
+else
+  # Existing third-party live runners expect a literal URI.
+  "$GENERATOR" --url "$PGX_URL" "$@"
+fi
 """
 
 def _lean_pg_generate_impl(ctx):
@@ -396,7 +410,7 @@ def _lean_pg_generate_impl(ctx):
     socat = _find_distribution_tool(socat_files, "socat", "socat")
     coreutils_files = ctx.files._coreutils
     mktemp = _find_distribution_tool(coreutils_files, "mktemp", "coreutils")
-    mkdir = _find_distribution_tool(coreutils_files, "mkdir", "coreutils")
+    coreutils = _find_distribution_tool(coreutils_files, "coreutils", "coreutils")
     rm = _find_distribution_tool(coreutils_files, "rm", "coreutils")
     sleep = _find_distribution_tool(coreutils_files, "sleep", "coreutils")
 
@@ -409,7 +423,7 @@ def _lean_pg_generate_impl(ctx):
             pg_ctl.path,
             socat.path,
             mktemp.path,
-            mkdir.path,
+            coreutils.path,
             rm.path,
             sleep.path,
             ctx.executable._generator.path,
@@ -555,7 +569,7 @@ def _pg_compat_snapshot_impl(ctx):
     socat = _find_distribution_tool(socat_files, "socat", "socat")
     coreutils_files = ctx.files._coreutils
     mktemp = _find_distribution_tool(coreutils_files, "mktemp", "coreutils")
-    mkdir = _find_distribution_tool(coreutils_files, "mkdir", "coreutils")
+    coreutils = _find_distribution_tool(coreutils_files, "coreutils", "coreutils")
     rm = _find_distribution_tool(coreutils_files, "rm", "coreutils")
     sleep = _find_distribution_tool(coreutils_files, "sleep", "coreutils")
 
@@ -568,7 +582,7 @@ def _pg_compat_snapshot_impl(ctx):
             pg_ctl.path,
             socat.path,
             mktemp.path,
-            mkdir.path,
+            coreutils.path,
             rm.path,
             sleep.path,
             ctx.executable._generator.path,
@@ -686,7 +700,7 @@ def _pg_live_test_impl(ctx):
     socat = _find_distribution_tool(socat_files, "socat", "socat")
     coreutils_files = ctx.files._coreutils
     mktemp = _find_distribution_tool(coreutils_files, "mktemp", "coreutils")
-    mkdir = _find_distribution_tool(coreutils_files, "mkdir", "coreutils")
+    coreutils = _find_distribution_tool(coreutils_files, "coreutils", "coreutils")
     rm = _find_distribution_tool(coreutils_files, "rm", "coreutils")
     sleep = _find_distribution_tool(coreutils_files, "sleep", "coreutils")
 
@@ -697,7 +711,7 @@ def _pg_live_test_impl(ctx):
         _runfile_expr(pg_ctl.short_path),
         _runfile_expr(socat.short_path),
         _runfile_expr(mktemp.short_path),
-        _runfile_expr(mkdir.short_path),
+        _runfile_expr(coreutils.short_path),
         _runfile_expr(rm.short_path),
         _runfile_expr(sleep.short_path),
         _runfile_expr(ctx.executable.runner.short_path),
@@ -712,6 +726,7 @@ def _pg_live_test_impl(ctx):
     preamble = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
+        "PGX_URL_STDIN=" + ("1" if ctx.attr.url_stdin else "0"),
         "export PGX_EXPECTED_SERVER_MAJOR=%s" % _shell_quote(str(ctx.attr.major)),
         'if [[ -z "${RUNFILES_DIR:-}" ]]; then',
         '  if [[ -d "$0.runfiles" ]]; then',
@@ -768,6 +783,7 @@ _pg_live_test = rule(
             cfg = "exec",
         ),
         "major": attr.int(mandatory = True),
+        "url_stdin": attr.bool(),
         "runner_args": attr.string_list(),
         "data": attr.label_list(allow_files = True),
         "_socat": attr.label(
@@ -946,6 +962,7 @@ def pg_live_test(
         args = None,
         data = None,
         visibility = None,
+        url_stdin = False,
         **kwargs):
     """Runs an acceptance executable on a fresh cluster.
 
@@ -962,6 +979,7 @@ def pg_live_test(
         arguments. Relative runfile paths start at the workspace root and
         therefore include the data file's package path.
       data: Additional runner runfiles.
+      url_stdin: Pass `--url -` and write the credential-bearing URL to stdin.
       visibility: Optional Bazel visibility.
       **kwargs: Additional common test attributes.
     """
@@ -973,6 +991,7 @@ def pg_live_test(
         name = name,
         database = _generation_label(database),
         runner = runner,
+        url_stdin = url_stdin,
         major = major,
         postgres = postgres if postgres != None else _postgres_for_major(major),
         runner_args = [] if args == None else args,

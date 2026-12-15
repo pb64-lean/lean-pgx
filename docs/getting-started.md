@@ -39,16 +39,16 @@ archive_override(
 
 archive_override(
     module_name = "pg-lean",
-    urls = ["https://github.com/pb64-lean/pg-lean/archive/dc138425b62265be0d54bbb117c569268622e065.tar.gz"],
-    strip_prefix = "pg-lean-dc138425b62265be0d54bbb117c569268622e065",
-    integrity = "sha256-WdqP/B+mnc0QE+L/VjoLFELPGFBZZVbokjfbsAt/WJ0=",
+    urls = ["https://github.com/pb64-lean/pg-lean/archive/06dbb73bb184d9da506976208fe52c8a08280035.tar.gz"],
+    strip_prefix = "pg-lean-06dbb73bb184d9da506976208fe52c8a08280035",
+    integrity = "sha256-PioOvvt4jK1QQ2dmMEgH8kjEwdt7lb5BxKusPZ8b3zw=",
 )
 
 archive_override(
     module_name = "tls13-lean",
-    urls = ["https://github.com/pb64-lean/tls13-lean/archive/54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55.tar.gz"],
-    strip_prefix = "tls13-lean-54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55",
-    integrity = "sha256-zU7ZdcRKnd26J44qRSjyOKH4x+ksB2beKKK/hxHmDZg=",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/a7077f0071de8abedc724d968f60d0c770a4b227.tar.gz"],
+    strip_prefix = "tls13-lean-a7077f0071de8abedc724d968f60d0c770a4b227",
+    integrity = "sha256-g7EMNbspnznr77/k3XJrqVmmg6bvSht25ezMvBUwCZs=",
 )
 
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
@@ -179,16 +179,25 @@ private def typed! (context : String) (result : Except Pgx.Typed.Error α) :
   | .ok value => pure value
   | .error error => throw (IO.userError s!"{context}: {error}")
 
-def findUser (raw : Pg.Connection) (id : Int64) :
+def findUser (checked : Pgx.Typed.CheckedConnection AppDb.database) (id : Int64) :
     Async (Option AppDb.Queries.GetUser.Row) := do
-  let checked ← typed! "attach AppDb" (← AppDb.attach raw)
   typed! "GetUser" (← AppDb.Queries.GetUser.run checked { id })
+
+def findUsers (config : Pg.ConnectConfig) (ids : Array Int64) :
+    Async (Array (Option AppDb.Queries.GetUser.Row)) := do
+  let raw ← Pg.connect config
+  try
+    let checked ← typed! "attach AppDb" (← AppDb.attach raw)
+    ids.mapM (findUser checked)
+  finally
+    raw.close
 ```
 
-The code that created `raw` must close it. A checked connection owns prepared
-statement cache state but not the underlying connection lifetime. Do not use
-the raw escape hatch to change session settings, deallocate generated prepared
-statements, or alter checked objects while the capability is active.
+Attach once per physical connection. If you use a pool, keep the checked
+connection and its prepared statement cache with that physical connection.
+Close `raw` when you retire the connection. Attachment rejects an active temporary
+schema. Keep the session settings and checked objects intact, and avoid
+creating temporary objects or deallocating generated statements after attachment.
 
 ## 7. Add compatibility and live tests
 
@@ -207,8 +216,10 @@ pg_compat_test(
 The macro selects its namespaced pinned distribution for each major. Use
 `pg_live_test(major = 18, ...)` for an executable that must exercise the
 generated API against a fresh server. The rule supplies `--url URL`, followed
-by one `--migration PATH` per declared migration, before custom arguments. The
-runner must replay those files in order before attachment. See the
+by one `--migration PATH` per declared migration, before custom arguments.
+On shared executors, set `url_stdin = True` and have your runner read the
+URL from standard input when it receives `--url -`. This keeps the temporary
+password out of process listings. Replay the migrations in order before attachment. See the
 [Bazel rule reference](reference/bazel-rules.md).
 
 ## Next steps

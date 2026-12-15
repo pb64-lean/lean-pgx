@@ -14,8 +14,11 @@ package «lean-pgx» where
   license := "Apache-2.0"
   leanOptions := #[⟨`experimental.module, true⟩]
 
+require «tls13-lean» from git
+  "https://github.com/pb64-lean/tls13-lean.git" @ "a7077f0071de8abedc724d968f60d0c770a4b227"
+
 require «pg-lean» from git
-  "https://github.com/pb64-lean/pg-lean.git" @ "dc138425b62265be0d54bbb117c569268622e065"
+  "https://github.com/pb64-lean/pg-lean.git" @ "06dbb73bb184d9da506976208fe52c8a08280035"
 
 @[default_target]
 lean_lib «Pgx» where

@@ -49,9 +49,12 @@ NOT NULL laws compose the actual evaluator loops with those scalar meanings.
 
 `CheckedConnection.attachment_contract` certifies actual session-then-catalog
 execution on the capability's physical connection. `Session.success_trace`
-establishes the nine ordered setting queries, accepted PostgreSQL major, UTF-8,
-timezone, string-literal mode, and effective search path. `CatalogContract.Agrees`
-specifies every normalized semantic descriptor and its exact type OID/array OID,
+establishes the ordered setting queries, accepted PostgreSQL major, UTF-8,
+timezone, string-literal mode, and effective search path. Generation and
+attachment both reject an active temporary namespace and verify `DateStyle`
+(`ISO, MDY`), `IntervalStyle` (`postgres`), `bytea_output` (`hex`), and
+`extra_float_digits` (`1`). `CatalogContract.Agrees` specifies every
+normalized semantic descriptor and its exact type OID/array OID,
 relation OID, and column attribute-number mapping. The final executable
 comparison constructs this proof after the detailed diagnostic checks.
 

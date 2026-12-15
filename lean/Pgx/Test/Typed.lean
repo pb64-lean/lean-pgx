@@ -207,13 +207,52 @@ private def isQueryDrift (result : Except Error α) : Bool :=
   | .error _ | .ok _ => false
 
 private def preparationFailureTests : IO Unit := do
-  let classified := preparationFailure (.transport "temporary socket failure")
-  assert! match classified with
-    | .postgres (.transport message) => message == "temporary socket failure"
-    | _ => false
-  assert! !isVerifiedDescriptorDrift classified
   assert! isVerifiedDescriptorDrift (.queryDrift "verified result descriptor mismatch")
   assert! !isVerifiedDescriptorDrift (.postgres .disconnected)
+
+  let fields : Pg.Protocol.ErrorFields := { fields := #[('C'.toUInt8, "25P02")] }
+  let cache : Cache Pg.Statement ← Std.Mutex.new #[]
+  let retired ← IO.mkRef false
+  let run := fun key prepare =>
+    Std.Async.Async.block (runPrepareOwner cache key id prepare (retired.set true))
+  -- An aborted transaction can reject Parse before it installs the name.
+  let .owner ← beginPrepareCache cache "query" | throw (IO.userError "expected first owner")
+  let .error (.postgres (.server _)) ← run "query" (pure (Preparation.prepareResponse "query"
+      (.ok #[.errorResponse fields, .ready .failed])))
+    | throw (IO.userError "lost server error before ParseComplete")
+  let .owner ← beginPrepareCache cache "query" | throw (IO.userError "Parse was not retried")
+  -- The same server error during Describe must never trigger a duplicate Parse.
+  let .error (.postgres (.server _)) ← run "query" (pure (Preparation.prepareResponse "query"
+      (.ok #[.parseComplete, .errorResponse fields, .ready .failed])))
+    | throw (IO.userError "lost server error after ParseComplete")
+  let .failed (.postgres (.server _)) ← beginPrepareCache cache "query"
+    | throw (IO.userError "Describe failure permitted a duplicate Parse")
+  assert! !(← retired.get)
+
+  -- An exception escaping the driver leaves installation uncertain. The
+  -- owner and the waiting call must observe the same failure, even if close fails.
+  let .owner ← beginPrepareCache cache "throw" | throw (IO.userError "expected exception owner")
+  let .wait waiter ← beginPrepareCache cache "throw" | throw (IO.userError "expected exception waiter")
+  let result ← Std.Async.Async.block <| runPrepareOwner cache "throw" id
+    (throw (IO.userError "simulated preparation exception")) (do
+      retired.set true
+      throw (IO.userError "simulated close exception"))
+  let .error (.postgres (.transport message)) := result
+    | throw (IO.userError "expected owner failure after exception")
+  assert! ← retired.get
+  let some (.error (.postgres (.transport waited))) ← IO.wait waiter.result?
+    | throw (IO.userError "waiter did not receive owner failure")
+  assert! waited == message
+  let .failed (.postgres (.transport _)) ← beginPrepareCache cache "throw"
+    | throw (IO.userError "uncertain preparation was retried")
+
+  let duplicate : Pg.Protocol.ErrorFields := { fields := #[('C'.toUInt8, "42P05")] }
+  assert! match Preparation.prepareResponse "query" (.ok #[.errorResponse duplicate, .ready .idle]) with
+    | .error ⟨.postgres (.server _), .unknown⟩ => true
+    | _ => false
+  assert! match Preparation.prepareResponse "query" (.error (.transport "disconnected")) with
+    | .error ⟨.postgres (.transport _), .unknown⟩ => true
+    | _ => false
 
 private def structuredErrorTests : IO Unit := do
   assert! Error.kind (.postgres .disconnected) == .postgres
@@ -233,6 +272,32 @@ private def structuredErrorTests : IO Unit := do
   assert! match Error.postgres? (.postgres (.transport "temporary")) with
     | some (.transport message) => message == "temporary"
     | _ => false
+
+private def float4Tests : IO Unit := do
+  let resolved : ResolvedType := {
+    expected := { key := { schema := "pg_catalog", name := "float4", kind := .base } }
+    oid := Pg.Oid.float4
+  }
+  let decode := decodeFloatComponentText resolved
+  let encode := fun (value : Float) => do
+    encodePlannedBuiltin (BinaryFloat4.mk (← narrowFloat4 value))
+  for (decimal, value) in #[
+      ("7.038531e-26", (Float32.ofBits 0x15ae43fd).toFloat),
+      ("+1.25E+2", 125.0), ("0", 0.0), ("-0", -0.0),
+      ("1e-45", (Float32.ofBits 0x00000001).toFloat),
+      ("-1e-45", (Float32.ofBits 0x80000001).toFloat),
+      ("3.4028235e+38", (Float32.ofBits 0x7f7fffff).toFloat),
+      ("Infinity", Pg.floatInf), ("-Infinity", -Pg.floatInf), ("NaN", Pg.floatNan)] do
+    assert! okEq ((decode decimal).map Float.toBits) value.toBits
+    assert! okEq (((float4ComponentText value).bind decode).map Float.toBits) value.toBits
+    assert! okEq (encode value) {
+      format := 1, value := some (Pg.Protocol.putUInt32 ByteArray.empty value.toFloat32.toBits)
+    }
+  for value in (#[1e39, -1e39, 1e-49, -1e-49] : Array Float) do
+    assert! (encode value matches .error (.encode _))
+    assert! (float4ComponentText value matches .error (.encode _))
+  for decimal in #["1e39", "-1e-49", "", ".", "1.2.3", "1e", "1e+-2", "1e2E3", "1_2"] do
+    assert! (decode decimal matches .error (.decode _))
 
 private def resolvedCodecTests : IO Unit := do
   let binary42 := ByteArray.mk #[0, 0, 0, 42]
@@ -334,10 +399,12 @@ private def preparedPlanTests (catalog : ResolvedCatalog database) : IO Unit := 
   assert! match ← beginPrepareCache cacheA "query-key" with
     | .owner => true
     | _ => false
-  assert! match ← beginPrepareCache cacheA "query-key" with
-    | .wait _ => true
-    | _ => false
+  let .wait completion ← beginPrepareCache cacheA "query-key"
+    | throw (IO.userError "expected pending cache entry")
   completePrepareCache cacheA "query-key" (.ok textPlan)
+  let some (.ok waited) ← IO.wait completion.result?
+    | throw (IO.userError "waiter did not receive prepared plan")
+  assert! waited.statement.name == statement.name
   assert! match ← beginPrepareCache cacheA "query-key" with
     | .ready plan => plan.statement.name == statement.name &&
         plan.statementNameUtf8.val == statement.name.toUTF8
@@ -345,6 +412,7 @@ private def preparedPlanTests (catalog : ResolvedCatalog database) : IO Unit := 
   assert! match ← beginPrepareCache cacheB "query-key" with
     | .owner => true
     | _ => false
+  completePrepareCache cacheB "query-key" (.ok textPlan)
   markPreparedCacheDrift cacheA "query-key" (.queryDrift "portal changed")
   assert! match ← beginPrepareCache cacheA "query-key" with
     | .failed (.queryDrift message) => message == "portal changed"
@@ -364,32 +432,26 @@ private def preparedPlanTests (catalog : ResolvedCatalog database) : IO Unit := 
       beginPrepareCache concurrentCache "concurrent-key")
   discard <| start.resolve ()
   let mut owners := 0
-  let mut waiters := 0
+  let mut waiters := #[]
   for contender in contenders do
     match ← IO.wait contender with
     | .ok .owner => owners := owners + 1
-    | .ok (.wait _) => waiters := waiters + 1
+    | .ok (.wait completion) => waiters := waiters.push completion
     | .ok _ => throw (IO.userError "concurrent first use observed a completed cache entry")
     | .error error => throw error
   assert! owners == 1
-  assert! waiters == contenderCount - 1
+  assert! waiters.size == contenderCount - 1
   completePrepareCache concurrentCache "concurrent-key" (.ok textPlan)
-
-  let retryCache : PreparedCache database ← Std.Mutex.new #[]
-  assert! match ← beginPrepareCache retryCache "retry" with
-    | .owner => true
-    | _ => false
-  completePrepareCache retryCache "retry"
-    (.error (.postgres (.transport "temporary")))
-  assert! match ← beginPrepareCache retryCache "retry" with
-    | .owner => true
-    | _ => false
+  for waiter in waiters do
+    let some (.ok plan) ← IO.wait waiter.result?
+      | throw (IO.userError "concurrent waiter did not receive the prepared plan")
+    assert! plan.statement.name == statement.name && plan.cacheKey == textPlan.cacheKey
 
   let driftCache : PreparedCache database ← Std.Mutex.new #[]
   assert! match ← beginPrepareCache driftCache "drift" with
     | .owner => true
     | _ => false
-  completePrepareCache driftCache "drift" (.error (.queryDrift "changed"))
+  completePrepareCache driftCache "drift" (.error ⟨.queryDrift "changed", .installed⟩)
   assert! match ← beginPrepareCache driftCache "drift" with
     | .failed (.queryDrift message) => message == "changed"
     | _ => false
@@ -701,6 +763,7 @@ def main : IO UInt32 := do
   typeObservationTests
   preparationFailureTests
   structuredErrorTests
+  float4Tests
   resolvedCodecTests
   semanticMetadataTests
   relationalMetadataTests
@@ -744,6 +807,10 @@ def main : IO UInt32 := do
   assert! legacyPreparedSpec.preparedDecode.isSome
   assert! legacyPreparedSpec.preparedSpanDecode.isNone
   assert! legacyPreparedSpec.preparedSpanDecoderBundle.isNone
+  let renamed : QuerySpec database Unit Nat .exactlyOne :=
+    { legacyPreparedSpec with name := "renamed_manual" }
+  assert! (Preparation.Identity.ofSpec legacyPreparedSpec).cacheKey !=
+    (Preparation.Identity.ofSpec renamed).cacheKey
   let binarySpanRow := Pg.Protocol.DataRowSpans.ofCells
     #[some "prefix".toUTF8,
       some (Pg.Protocol.putUInt32 ByteArray.empty (UInt32.ofNat 42)), none]
@@ -851,6 +918,15 @@ def main : IO UInt32 := do
   assert! isQueryDrift
     (decodePlannedSpan echoCodec resolveTestType
       { expected := int4Desc, oid := Pg.Oid.int4 } 1 echoRow 3)
+  -- The codec callbacks themselves accept anything. Even when the key and
+  -- OID match, a different descriptor must fail before dispatch.
+  let mismatched := { echoCodec with expected := { int4Desc with notNull := true } }
+  let resolved : ResolvedType := { expected := int4Desc, oid := Pg.Oid.int4 }
+  assert! isSchemaDrift (encodeResolved mismatched catalog int4 selectedCell)
+  assert! isSchemaDrift (decodeResolved mismatched catalog int4 1 (some selectedCell))
+  assert! isSchemaDrift (encodePlanned mismatched resolveTestType resolved selectedCell)
+  assert! isSchemaDrift (decodePlanned mismatched resolveTestType resolved 1 (some selectedCell))
+  assert! isSchemaDrift (decodePlannedSpan mismatched resolveTestType resolved 1 echoRow 1)
   let encoded ← match encodeBuiltin catalog int4 (42 : Int32) with
     | .ok value => pure value
     | .error error => throw (IO.userError (toString error))

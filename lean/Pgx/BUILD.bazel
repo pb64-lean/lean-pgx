@@ -5,6 +5,18 @@ load("@rules_lean//lean:defs.bzl", "lean_library")
 package(default_visibility = ["//visibility:private"])
 
 lean_library(
+    name = "cli",
+    srcs = ["Cli.lean"],
+    deps = ["@pg_lean//:pg_lean"],
+    strip_module_prefix = "lean",
+    visibility = [
+        "//examples/app_db:__pkg__",
+        "//examples/quickstart:__pkg__",
+        "//lean:internal",
+    ],
+)
+
+lean_library(
     name = "pg_typed",
     srcs = ["Typed.lean"],
     deps = [

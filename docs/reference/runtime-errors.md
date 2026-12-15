@@ -46,9 +46,11 @@ safe.
 ## Query drift and prepared cache state
 
 Preparation is lazy and shared by calls on one checked connection. A verified
-statement is reused. Descriptor drift for an already-created generated
-statement remains sticky in that connection's cache; transient failures before
-a usable preparation may be retried by a later call.
+statement is reused. A later call can retry a failed Parse when the statement
+name is known to be free. After Parse succeeds, a Describe failure or descriptor
+drift stays in that connection's cache because the name survives rollback.
+If preparation is interrupted and installation is uncertain, the runtime
+reports the failure to all waiters and closes the connection.
 
 Recreate the raw connection after correcting drift. Do not use
 `CheckedConnection.raw` to deallocate or replace generated statement names.

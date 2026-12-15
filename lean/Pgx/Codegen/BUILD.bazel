@@ -40,13 +40,22 @@ lean_library(
 )
 
 lean_library(
+    name = "sql",
+    srcs = ["Sql.lean"],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
     name = "probe",
     srcs = ["Probe.lean"],
     deps = [
         ":constraint_parser",
         ":projection",
+        ":sql",
         "//lean/Pgx/Codegen/Probe:pg17",
         "//lean/Pgx/Codegen/Probe:pg18",
+        "//lean/Pgx/Typed:session",
         "//lean/Pgx:type_mapping",
         "@pg_lean//:pg_lean",
     ],
@@ -61,6 +70,7 @@ lean_library(
         ":constraint_parser",
         ":identifier",
         ":projection",
+        ":sql",
         "//lean/Pgx/Constraint:semantics",
         "//lean/Pgx:pg_typed",
         "//lean/Pgx:type_mapping",
@@ -76,6 +86,7 @@ lean_binary(
         ":emit",
         ":manifest",
         ":probe",
+        "//lean/Pgx:cli",
         "//lean/Pgx/IR:json",
         "@pg_lean//:pg_lean",
     ],

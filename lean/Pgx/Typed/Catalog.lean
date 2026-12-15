@@ -2100,9 +2100,8 @@ representation fields. Applications must not construct or inspect it. -/
 inductive CacheEntryState (α : Type) where
   | pending (completion : IO.Promise (Except Error α))
   | ready (plan : α)
-  /-- Descriptor drift is sticky: PostgreSQL has already installed the named
-  statement, so retrying the same name would itself be a protocol error. -/
-  | drifted (error : Error)
+  /-- The name is no longer safe to prepare on this connection. -/
+  | failed (error : Error)
 
 structure CacheEntry (α : Type) where
   key : String
@@ -2122,13 +2121,7 @@ inductive CacheDecision (α : Type) where
 
 abbrev PrepareDecision (db : DatabaseDesc) := CacheDecision (PreparedQueryPlan db)
 
-/-- A failed Parse/Describe request has not verified descriptor drift. Preserve
-the underlying PostgreSQL error so transient failures remain retryable. -/
-def preparationFailure (error : Pg.Error) : Error :=
-  .postgres error
-
-/-- Only a descriptor mismatch established after successful Parse/Describe is
-sticky in the prepared-statement cache. -/
+/-- Execution errors invalidate an existing plan only on verified drift. -/
 def isVerifiedDescriptorDrift : Error → Bool
   | .queryDrift _ => true
   | _ => false
@@ -2176,7 +2169,7 @@ def lookupPrepared (conn : CheckedConnection db) (key : String) :
       if entry.key != key then none
       else match entry.state with
         | .ready receipt => some receipt.plan.statement
-        | .pending _ | .drifted _ => none
+        | .pending _ | .failed _ => none
 
 /-- Cache-level form used by the checked connection wrapper and focused tests.
 A fresh physical connection owns a fresh value of this cache. -/
@@ -2185,7 +2178,7 @@ def beginPrepareCache (cache : Cache α) (key : String) : IO (CacheDecision α) 
     let entries ← get
     match entries.find? (fun entry => entry.key == key) with
     | some { state := .ready plan, .. } => pure (.ready plan)
-    | some { state := .drifted error, .. } => pure (.failed error)
+    | some { state := .failed error, .. } => pure (.failed error)
     | some { state := .pending completion, .. } => pure (.wait completion)
     | none =>
       let completion ← IO.Promise.new
@@ -2198,12 +2191,10 @@ def beginPrepare (conn : CheckedConnection db) (key : String) :
     IO (CacheDecision (Preparation.Receipt conn.raw conn.catalog)) :=
   beginPrepareCache conn.preparedValue key
 
-/-- Publish the owner's result.  Descriptor drift stays sticky because the
-named statement already exists; pre-Parse/transient failures are evicted so a
-later call may retry.  Every result wakes current waiters. -/
+/-- Publish without throwing. Only evict a failed name if Parse is known
+not to have installed it. Release waiters outside the cache lock. -/
 def completePrepareCache (cache : Cache α) (key : String)
-    (result : Except Error α) (stickyFailure : Bool := false) :
-    IO Unit := do
+    (result : Except Preparation.Failure α) : BaseIO Unit := do
   let completion? ← cache.atomically do
     let entries ← get
     let some index := entries.findIdx? (fun entry => entry.key == key)
@@ -2211,27 +2202,37 @@ def completePrepareCache (cache : Cache α) (key : String)
     let some entry := entries[index]?
       | pure none
     match entry.state with
-    | .ready _ | .drifted _ => pure none
+    | .ready _ | .failed _ => pure none
     | .pending completion =>
       match result with
       | .ok plan =>
         set (entries.set! index { key, state := .ready plan })
-      | .error error =>
-        if stickyFailure || isVerifiedDescriptorDrift error then
-          set (entries.set! index { key, state := .drifted error })
-        else
+      | .error failure =>
+        if failure.installation == .absent then
           set (entries.filter (fun value => value.key != key))
+        else
+          set (entries.set! index { key, state := .failed failure.error })
       pure (some completion)
   match completion? with
   | none => pure ()
-  | some completion => discard <| completion.resolve result
+  | some completion => completion.resolve (result.mapError (·.error))
 
-/-- Publish a checked connection's preparation result. -/
-def completePrepare (conn : CheckedConnection db) (key : String)
-    (result : Except Error (Preparation.Receipt conn.raw conn.catalog))
-    (stickyFailure : Bool := false) :
-    IO Unit :=
-  completePrepareCache conn.preparedValue key result stickyFailure
+/-- Every owner exit settles its promise, including an exception escaping the
+driver. Publish the failure before attempting potentially blocking shutdown. -/
+def runPrepareOwner (cache : Cache α) (key : String) (store : β → α)
+    (prepare : Async (Except Preparation.Failure β)) (retire : Async Unit) :
+    Async (Except Error β) := do
+  let result ← try prepare catch _ =>
+    pure (.error ⟨.postgres (.transport "statement preparation interrupted"), .unknown⟩)
+  completePrepareCache cache key (result.map store)
+  if let .error ⟨_, .unknown⟩ := result then
+    try retire catch _ => pure ()
+  pure (result.mapError (·.error))
+
+def prepareOwner (conn : CheckedConnection db) (identity : Preparation.Identity) :
+    Async (Except Error (Preparation.For conn.raw conn.catalog identity)) :=
+  runPrepareOwner conn.preparedValue identity.cacheKey Subtype.val
+    (Preparation.run conn.raw conn.catalog identity) conn.raw.close
 
 /-- Promote a ready plan to sticky drift after PostgreSQL execution or the
 portal RowDescription proves that the cached descriptor contract changed. -/
@@ -2246,8 +2247,8 @@ def markPreparedCacheDrift (cache : Cache α) (key : String)
         | return
       match entry.state with
       | .ready _ =>
-        set (entries.set! index { key, state := .drifted error })
-      | .pending _ | .drifted _ => pure ()
+        set (entries.set! index { key, state := .failed error })
+      | .pending _ | .failed _ => pure ()
 
 /-- Checked-connection wrapper for sticky execution-time descriptor drift. -/
 def markPreparedDrift (conn : CheckedConnection db) (key : String)

@@ -49,6 +49,9 @@ def main : IO UInt32 := do
     | .ok command => pure command
     | .error error => throw (IO.userError s!"{error}")
   assert! command.tag == "UPDATE 3"
+  let empty := { rows with rows := #[], tag := "EMPTY" }
+  assert! kindIs (CheckedQuery.finish (spec .execute) catalog plan empty) .queryDrift
+  assert! kindIs (CheckedQuery.finish (spec .many) catalog plan empty) .queryDrift
   assert! kindIs (CheckedQuery.finish (spec .execute) catalog plan rows) .queryDrift
   let wrongWidth := { rows with rows := #[Pg.Protocol.DataRowSpans.ofCells #[]] }
   assert! kindIs (CheckedQuery.finish (spec .exactlyOne) catalog plan wrongWidth) .queryDrift

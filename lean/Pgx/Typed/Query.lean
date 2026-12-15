@@ -45,14 +45,7 @@ private def prepareChecked (db : DatabaseDesc)
   | .wait completion => do
     let result ← await completion
     pure <| result.bind (acceptCachedPlan conn identity spec)
-  | .owner =>
-    match ← Preparation.run conn.raw conn.catalog identity with
-    | .error failure =>
-      Internal.completePrepare conn key (.error failure.error) failure.installed
-      pure (.error failure.error)
-    | .ok receipt =>
-      Internal.completePrepare conn key (.ok receipt.val) true
-      pure (.ok receipt)
+  | .owner => Internal.prepareOwner conn identity
 
 private def validateEncodedParams (expected : Nat) (encoded : @& EncodedParams) :
     Except Error Unit := do
@@ -423,6 +416,7 @@ def encodeParams (spec : QuerySpec db Params Row cardinality)
 def finish (spec : QuerySpec db Params Row cardinality)
     (catalog : ResolvedCatalog db) (plan : PreparedQueryPlan db) (rows : Pg.SpanRows) :
     Except Error (QueryResult cardinality Row) :=
+  if rows.tag == "EMPTY" then .error (.queryDrift "PostgreSQL returned an empty query response") else
   match cardinality with
   | .execute =>
       if rows.rows.isEmpty then .ok { tag := rows.tag }
@@ -463,15 +457,18 @@ theorem finish_success {spec : QuerySpec db Params Row cardinality}
     {result : QueryResult cardinality Row}
     (finished : finish spec catalog plan rows = .ok result) :
     Finishes spec catalog plan rows result := by
+  unfold finish at finished
+  split at finished
+  · contradiction
   cases cardinality with
   | execute =>
-    simp only [finish] at finished
+    dsimp only at finished
     split at finished
     · cases Except.ok.inj finished
       exact ⟨by simpa using ‹rows.rows.isEmpty = true›, rfl⟩
     · contradiction
   | exactlyOne =>
-    simp only [finish] at finished
+    dsimp only at finished
     split at finished
     · rename_i one
       obtain ⟨values, shape⟩ := Array.size_eq_one_iff.mp one
@@ -480,7 +477,7 @@ theorem finish_success {spec : QuerySpec db Params Row cardinality}
       exact decodeRow_success (spec := spec) finished
     · contradiction
   | zeroOrOne =>
-    simp only [finish] at finished
+    dsimp only at finished
     split at finished
     · exact .inl ⟨by simpa using ‹rows.rows.isEmpty = true›, (Except.ok.inj finished).symm⟩
     · split at finished
@@ -497,7 +494,7 @@ theorem finish_success {spec : QuerySpec db Params Row cardinality}
     have mapped : rows.rows.toList.mapM (decodeRowReference spec plan catalog rows.columns) =
         .ok result.toList := by
       rw [← Array.toList_mapM]
-      simpa only [finish, decodeManyRows, decodeManyRowsReference, Functor.map, Except.map] using
+      simpa only [decodeManyRows, decodeManyRowsReference, Functor.map, Except.map] using
         congrArg (Functor.map Array.toList) finished
     exact (list_mapM_success mapped).imp fun _ _ decoded => decodeRow_success decoded
 

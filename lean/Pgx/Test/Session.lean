@@ -40,6 +40,16 @@ def main : IO Unit := do
       .ok #[{ rows := #[#[some (ByteArray.mk #[255])]] }],
       .ok #[{ rows := #[#[some "UTC".toUTF8], #[some "UTC".toUTF8]] }]] do
     expect (!(Session.setting "TimeZone" invalid).isOk) "malformed setting response"
+  let formats := #[some "ISO, MDY".toUTF8, some "postgres".toUTF8, some "hex".toUTF8, some "1".toUTF8]
+  let readback := fun (oid : Option ByteArray) =>
+    Session.environment (.ok #[{ rows := #[formats.push oid] }])
+  expect ((readback (some "0".toUTF8)).toOption == some Session.expectedEnvironment)
+    "compatible text formats and no temporary schema"
+  expect ((readback (some "123".toUTF8)).toOption != some Session.expectedEnvironment)
+    "active temporary schema"
+  expect (!(readback none).isOk) "NULL temporary schema OID"
+  expect (!(Session.environment (.ok #[{ rows := #[formats] }])).isOk)
+    "missing temporary schema OID"
   let path : Raw := .ok #[{ rows := #[#[some "app".toUTF8], #[some "public".toUTF8]] }]
   expect ((Session.effectivePath path).toOption == some #["app", "public"]) "ordered effective path"
   expect ((Session.effectivePath (.ok #[{}])).toOption == some #[]) "empty effective path"

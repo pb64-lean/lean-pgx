@@ -21,7 +21,7 @@ structure Identity where
 
 @[expose] def Identity.ofSpec (spec : QuerySpec db Params Row cardinality) : Identity := {
   cacheKey := if spec.cacheKey.isEmpty then
-    queryCacheKey db.contractHash spec.contractHash spec.sql else spec.cacheKey
+    queryCacheKey db.contractHash spec.contractHash spec.sql spec.name else spec.cacheKey
   contractHash := spec.contractHash
   sql := spec.sql
   params := spec.params
@@ -32,28 +32,35 @@ structure Identity where
 def Identity.statementName (identity : Identity) : String :=
   "pgx_" ++ String.ofList (identity.cacheKey.toList.take 48)
 
+/-- Named statements survive a failed Describe and transaction rollback.
+Only a known absence permits another Parse on the same connection. -/
+inductive Installation where
+  | absent
+  | installed
+  | unknown
+  deriving BEq
+
 structure Failure where
   error : Error
-  /-- Parse/Describe succeeded, so the server already owns this name. -/
-  installed : Bool
+  installation : Installation
 
 inductive Command where
   | prepare (connection : Pg.Connection) (name sql : String) (oids : Array UInt32)
 
-@[expose] def Outcome (_ : Command) := Except Pg.Error Pg.Statement
+@[expose] def Outcome (_ : Command) := Except Failure Pg.Statement
 
 def program (connection : Pg.Connection) (catalog : ResolvedCatalog db)
     (identity : Identity) :
     Execution.Program Command Outcome (Except Failure (PreparedQueryPlan db)) :=
   match resolvePreparedParams catalog identity.params with
-  | .error error => .done (.error ⟨error, false⟩)
+  | .error error => .done (.error ⟨error, .absent⟩)
   | .ok resolved =>
       .call (.prepare connection identity.statementName identity.sql (resolved.map (·.oid))) fun
-        | .error error => .done (.error ⟨.postgres error, false⟩)
+        | .error failure => .done (.error failure)
         | .ok statement => .done <|
             (createPreparedQueryPlan catalog identity.cacheKey identity.contractHash
               identity.params resolved identity.columns identity.resultFormats statement).mapError
-                (fun error => ⟨error, true⟩)
+                (fun error => ⟨error, .installed⟩)
 
 /-- A successful preparation records the exact connection, SQL, OID vector,
 returned statement, and successful descriptor-plan construction. -/
@@ -96,8 +103,32 @@ structure Receipt (connection : Pg.Connection) (catalog : ResolvedCatalog db) wh
 @[expose] def For (connection : Pg.Connection) (catalog : ResolvedCatalog db) (identity : Identity) :=
   { receipt : Receipt connection catalog // receipt.identity = identity }
 
+/-- Retain ParseComplete from the driver's Parse/Describe/Sync batch. The
+ordinary `prepare` API discards this distinction on a server error. -/
+def prepareResponse (name : String) (response : Except Pg.Error (Array Pg.Protocol.Machine.Event)) :
+    Except Failure Pg.Statement := do
+  let events ← response.mapError fun error =>
+    ⟨.postgres error, match error with | .rejected _ => .absent | _ => .unknown⟩
+  let mut statement : Pg.Statement := { name }
+  let mut parsed := false
+  for event in events do
+    match event with
+    | .parseComplete => parsed := true
+    | .parameterDescription oids => statement := { statement with paramTypes := oids }
+    | .rowDescription columns => statement := { statement with columns }
+    | .errorResponse fields =>
+      -- A duplicate name leaves ownership of the existing statement unknown.
+      let installation := if parsed then Installation.installed
+        else if fields.sqlState? == some "42P05" then .unknown else .absent
+      throw ⟨.postgres (.server fields), installation⟩
+    | _ => pure ()
+  unless parsed do
+    throw ⟨.postgres (.transport "missing ParseComplete during preparation"), .unknown⟩
+  pure statement
+
 private def invoke : (command : Command) → Std.Async.Async (Outcome command)
-  | .prepare connection name sql oids => Pg.Connection.prepare connection name sql oids
+  | .prepare connection name sql oids => do
+    pure <| prepareResponse name (← connection.run #[.parse name sql oids, .describeStatement name, .sync])
 
 def run (connection : Pg.Connection) (catalog : ResolvedCatalog db) (identity : Identity) :
     Std.Async.Async (Except Failure (For connection catalog identity)) :=

@@ -65,7 +65,7 @@ lean_pg_library(
 
 | Attribute | Required/default | Description |
 | --- | --- | --- |
-| `name` | required | Compiled Lean library target. Also creates `<name>_gen` and private `<name>_srcs`. |
+| `name` | required | Compiled Lean library target. Also creates the generation target `<name>_gen`. |
 | `module_prefix` | required | Root generated Lean module, such as `AppDb`. Dots map to directories. |
 | `migrations` | required | Ordered `.sql` DDL inputs replayed into an empty database. |
 | `queries` | required | A target providing `PgQuerySetInfo`. |
@@ -169,6 +169,7 @@ pg_live_test(
 | `postgres` | selected from `major` | Optional execution-distribution override. Normally omit it; the binary's actual major is verified at test startup. |
 | `args` | `[]` | Arguments appended verbatim after generated connection/migration arguments. Relative runfile paths start at the workspace root and therefore include the package path. |
 | `data` | `[]` | Additional declared files needed by the runner. |
+| `url_stdin` | `False` | Pass `--url -` and supply the temporary URL as one line on standard input. |
 | `visibility` | package default | Normal Bazel visibility; private unless the caller's package overrides its default. |
 | `**kwargs` | none | Additional test-rule attributes. |
 
@@ -179,6 +180,17 @@ The runner receives this command-line shape:
   --migration <first-path> [--migration <next-path> ...] \
   <args...>
 ```
+
+Every transient cluster requires SCRAM-SHA-256 with a fresh password. The
+generator and compatibility probes read the URL from standard input. Set
+`url_stdin = True` for live runners on shared executors to keep credentials
+out of process listings. Existing runners receive the URL in the argument
+list by default. Never log the URL.
+
+The generator and bundled example runners use the URL's `sslmode` if present.
+Otherwise they use `PGSSLMODE`, rejecting invalid values, and default to
+`disable` if it is unset. If the URL includes `sslrootcert` or
+`PGSSLROOTCERT` is nonempty, the effective mode must be `verify-full`.
 
 The test owns server startup, readiness, shutdown, logs on failure, and cleanup.
 The runner must replay the supplied migration paths in order before attachment;

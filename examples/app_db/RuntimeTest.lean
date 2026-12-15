@@ -1,3 +1,4 @@
+import Pgx.Cli
 import AppDb
 
 /-!
@@ -12,6 +13,7 @@ OIDs observed during generation.
 namespace AppDb.RuntimeTest
 
 open Std.Async
+open Pgx.Cli (withConnection)
 
 private structure Options where
   url : String
@@ -85,17 +87,6 @@ private def verifyGeneratedNotValidMetadata : Async Unit := do
     | fail "generated metadata omitted the NOT VALID table constraint"
   unless constraint.kind == .check && !constraint.validated do
     fail "generated metadata did not preserve the NOT VALID table constraint"
-
-private def withConnection (config : Pg.ConnectConfig)
-    (body : Pg.Connection → Async α) : Async α := do
-  let conn ← Pg.connect config
-  try
-    let value ← body conn
-    conn.close
-    pure value
-  catch error =>
-    try conn.close catch _ => pure ()
-    throw error
 
 private def installOidFillers (conn : Pg.Connection) : Async Unit := do
   let sql :=
@@ -255,6 +246,10 @@ private def exerciseGeneratedQueries
       listedUser.val.displayName == some "Runtime User" do
     fail "ListUsers.many decoded unexpected field values"
 
+  let rollup ← typed! "RollupUsers.many" (← AppDb.Queries.RollupUsers.run conn {})
+  unless rollup.map (·.val.organizationId) == #[some organizationId, none] do
+    fail "ROLLUP did not preserve the detail key and NULL grand total key"
+
   let found? ← typed! "FindUserByEmail.zeroOrOne"
     (← AppDb.Queries.FindUserByEmail.run conn { email })
   let some found := found?
@@ -287,6 +282,38 @@ private def exerciseGeneratedQueries
     fail s!"missing exactlyOne row returned the wrong error: {error}"
   | .ok _ =>
     fail "missing exactlyOne row unexpectedly decoded successfully"
+
+private def exerciseFloatParameters
+    (conn : Pgx.Typed.CheckedConnection AppDb.database) : Async Unit := do
+  let spec := AppDb.Queries.EchoFloats.spec
+  for value in (#[1e39, -1e39, 1e-49, -1e-49] : Array Float) do
+    let scalar : AppDb.Queries.EchoFloats.Params := {
+      narrow := some value, wide := value, samples := #[some value], singleSamples := #[]
+    }
+    for params in #[scalar, { scalar with narrow := none, singleSamples := #[some value] }] do
+      unless spec.encode conn.catalog params matches .error (.encode _) do
+        fail "ordinary encoder did not reject an out-of-range float4"
+      unless (← AppDb.Queries.EchoFloats.run conn params) matches .error (.encode _) do
+        fail "prepared query did not reject an out-of-range float4"
+  for value in (#[0.0000001, 1.123456789, 1.125e30, 0.0, -0.0,
+      (Float32.ofBits 0x15ae43fd).toFloat, (Float32.ofBits 0x00000001).toFloat,
+      (Float32.ofBits 0x80000001).toFloat, (Float32.ofBits 0x7f7fffff).toFloat,
+      Pg.floatInf, -Pg.floatInf, Pg.floatNan] : Array Float) do
+    let params : AppDb.Queries.EchoFloats.Params := {
+      narrow := some value, wide := value, samples := #[some value], singleSamples := #[some value]
+    }
+    let encoded ← typed! "encode float parameters" (spec.encode conn.catalog params)
+    unless encoded.formats == #[1, 1, 0, 0] && spec.resultFormats == #[1, 1, 1, 0] &&
+        encoded.values[0]! == some (Pg.Protocol.putUInt32 ByteArray.empty value.toFloat32.toBits) &&
+        encoded.values[1]! == some (Pg.putInt64BE value.toBits.toInt64) do
+      fail "ordinary float parameter encoding changed its wire format or bits"
+    let row ← typed! "round-trip float parameters" (← AppDb.Queries.EchoFloats.run conn params)
+    let narrowBits := some value.toFloat32.toFloat.toBits
+    unless row.val.narrow.map Float.toBits == narrowBits &&
+        row.val.singles.map (·.map (·.map Float.toBits)) == some #[narrowBits, narrowBits] &&
+        row.val.wide.map Float.toBits == some value.toBits &&
+        row.val.nested.map Float.toBits == some value.toBits do
+      fail "prepared float round-trip changed the expected bits"
 
 private def exercisePreparedIdentity
     (conn : Pgx.Typed.CheckedConnection AppDb.database) : Async Unit := do
@@ -664,16 +691,29 @@ private def exerciseRangeMetadataDrift
     pure ()
 
 private def runAcceptance (options : Options) : Async Unit := do
-  let config ← match Pg.ConnectConfig.parseUri options.url with
-    | .ok value => pure value
-    | .error error => fail s!"invalid PostgreSQL URL: {error}"
+  let config ← Pgx.Cli.readConfig options.url
   withConnection config fun raw => do
     installOidFillers raw
     replayMigrations raw options.migrations
     verifyGeneratedNotValidMetadata
+    withConnection config fun shadowed => do
+      let _ ← pg! "create shadowing temp table" (← shadowed.exec
+        "CREATE TEMP TABLE users (LIKE app.users)")
+      expectSchemaDriftContaining "active temporary schema" shadowed
+    let _ ← pg! "override text formats" (← raw.exec
+      "SET DateStyle TO 'SQL, DMY'; SET IntervalStyle TO 'sql_standard'; \
+       SET bytea_output TO 'escape'; SET extra_float_digits TO -8")
     let checked ← attach! "attach generated AppDb" raw
+    let formats ← pg! "check installed text formats" (← raw.query
+      "SELECT current_setting('DateStyle'), current_setting('IntervalStyle'), \
+       current_setting('bytea_output'), current_setting('extra_float_digits')")
+    let #[result] := formats | fail "expected one text format readback"
+    unless result.rows == #[#[some "ISO, MDY".toUTF8, some "postgres".toUTF8,
+        some "hex".toUTF8, some "1".toUTF8]] do
+      fail "attachment did not restore compatible text formats"
     exerciseSourceContracts raw checked
     exerciseIntervalTypmods raw
+    exerciseFloatParameters checked
     exercisePreparedIdentity checked
     exerciseTransientPrepareFailure raw checked
     let organizationId ← insertOrganization raw

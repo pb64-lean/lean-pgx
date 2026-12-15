@@ -1,6 +1,8 @@
 import Pgx.TypeMapping
+import Pgx.Typed.Session
 import Pgx.Codegen.ConstraintParser
 import Pgx.Codegen.Projection
+import Pgx.Codegen.Sql
 import Pgx.Codegen.Probe.Pg17
 import Pgx.Codegen.Probe.Pg18
 import Pg.Connection
@@ -329,55 +331,11 @@ def configureSession (conn : Pg.Connection) (session : Pgx.SessionContract) :
     return .error (.invalidConfig "generated contracts require UTF8 client encoding")
   if isBlank session.timezone then
     return .error (.invalidConfig "session timezone must not be empty")
-  let searchPath := String.intercalate ", "
-    (session.searchPath.map sqlIdentifier).toList
-  for (name, value) in #[
-      ("search_path", searchPath),
-      ("TimeZone", session.timezone),
-      ("client_encoding", session.encoding),
-      ("standard_conforming_strings",
-        if session.standardConformingStrings then "on" else "off")] do
-    match ← setConfig conn name value with
-    | .error error => return .error error
-    | .ok () => pure ()
-  match ← currentSetting conn "TimeZone" with
-  | .error error => return .error error
-  | .ok actual =>
-    unless actual == session.timezone do
-      return .error (.invalidConfig
-        s!"PostgreSQL canonicalized timezone {session.timezone} to {actual}; \
-          use the canonical value in the session contract")
-  match ← currentSetting conn "client_encoding" with
-  | .error error => return .error error
-  | .ok actual =>
-    unless actual.toUpper == session.encoding.toUpper do
-      return .error (.catalog
-        s!"client_encoding is {actual}, expected {session.encoding}")
-  match ← currentSetting conn "standard_conforming_strings" with
-  | .error error => return .error error
-  | .ok actual =>
-    match parseBool "standard_conforming_strings" actual with
-    | .error error => return .error error
-    | .ok enabled =>
-      unless enabled == session.standardConformingStrings do
-        return .error (.catalog
-          s!"standard_conforming_strings is {actual}, expected \
-            {session.standardConformingStrings}")
-  match ← queryOne conn "read effective search_path"
-      "SELECT schema_name FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) \
-       WITH ORDINALITY AS path(schema_name, ordinal) ORDER BY ordinal" with
-  | .error error => return .error error
-  | .ok rows =>
-    let mut actual : Array String := #[]
-    for row in rows.rows do
-      match cell "read effective search_path" row 0 with
-      | .error error => return .error error
-      | .ok schema => actual := actual.push schema
-    unless actual == session.searchPath do
-      return .error (.invalidConfig
-        s!"effective search_path is {repr actual}, expected {repr session.searchPath}; \
-          list pg_catalog explicitly and remove missing schemas")
-  pure (.ok ())
+  match ← Pgx.Typed.Session.configure session conn with
+  | .ok () => pure (.ok ())
+  | .error (.postgres error) => pure (.error (.postgres "configure session" error))
+  | .error (.schemaDrift message) => pure (.error (.invalidConfig message))
+  | .error error => pure (.error (.catalog (toString error)))
 
 private def validateParameterInput (query : QueryInput) : Except Error Unit := do
   let ordered := query.parameters.toList.mergeSort
@@ -452,7 +410,7 @@ def validateConfig (config : Config) : Except Error Unit := do
       throw (.invalidConfig "query names must not be empty")
     if queryNames.contains query.name then
       throw (.invalidConfig s!"query name {query.name} is duplicated")
-    if isBlank query.sql then
+    unless hasSqlToken query.sql do
       throw (.invalidQuery query.name "SQL source is empty")
     validateParameterInput query
     queryNames := queryNames.push query.name
@@ -1957,7 +1915,7 @@ private def explainSql (statement : Pg.Statement) : String :=
     sqlIdentifier statement.name ++ invocation
 
 private def knownPlanNodeTypes : Array String := #[
-  "Aggregate", "Append", "BitmapAnd", "Bitmap Heap Scan", "Bitmap Index Scan",
+  "Append", "BitmapAnd", "Bitmap Heap Scan", "Bitmap Index Scan",
   "BitmapOr", "CTE Scan", "Custom Scan", "Delete", "Foreign Scan",
   "Function Scan", "Gather", "Gather Merge", "Group", "Hash", "Hash Join",
   "Incremental Sort", "Index Only Scan", "Index Scan", "Insert", "Limit",
@@ -2008,6 +1966,11 @@ private partial def analyzePlanNode : Lean.Json →
         | some (.str kind) => some kind
         | _ => none
       let shape := match kind with
+        -- ROLLUP, CUBE and GROUPING SETS synthesize NULLs even for
+        -- direct references to NOT NULL columns in a single base scan.
+        | some "Aggregate" =>
+          if fields.contains "Grouping Sets" || fields.get? "Strategy" == some (.str "Mixed")
+          then .uncertain else .noOuterJoin
         | some kind =>
           if knownPlanNodeTypes.contains kind then .noOuterJoin else .uncertain
         | _ => .uncertain

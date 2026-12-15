@@ -29,6 +29,7 @@ lean_binary(
     srcs = ["Main.lean"],
     deps = [
         ":quickstart_db",
+        "//lean/Pgx:cli",
         "@pg_lean//:pg_lean",
     ],
 )
@@ -37,4 +38,5 @@ pg_live_test(
     name = "runtime_test",
     database = ":quickstart_db",
     runner = ":quickstart",
+    url_stdin = True,
 )

@@ -112,11 +112,14 @@ settings, resolving symbolic catalog objects, and comparing descriptors. The
 dependent type prevents a checked capability for one generated database from
 being passed to a query for another.
 
-Query preparation is lazy and cached. The cache key includes database and query
-contract hashes plus SQL. Before binding, runtime code compares prepared
-parameter and result descriptors. Before decoding each result set, it checks
-the returned column descriptors again. Local refined values are constructed
-only by their generated validators.
+Query preparation is lazy and cached. The generated cache key hashes the
+database contract, query hash, unique manifest name, and SQL. This keeps
+queries with identical SQL but different parameter contracts in separate
+cache entries. Before binding, runtime code compares prepared parameter and
+result descriptors. Before decoding each result set, it checks the returned
+column descriptors again. Custom codecs must match their resolved type
+descriptors. Local refined values are constructed only by their generated
+validators.
 
 This capability assumes exclusive respect for its invariants: callers must not
 mutate the raw session contract, deallocate cached statements, or alter schema

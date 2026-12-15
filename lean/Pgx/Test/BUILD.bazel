@@ -212,3 +212,10 @@ lean_test(
     deps = ["//lean/Pgx/Logic:constraint"],
     strip_module_prefix = "lean",
 )
+
+lean_test(
+    name = "cli_test",
+    srcs = ["Cli.lean"],
+    deps = ["//lean/Pgx:cli"],
+    strip_module_prefix = "lean",
+)

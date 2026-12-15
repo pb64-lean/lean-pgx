@@ -344,12 +344,56 @@ structure EncodedParams where
   formats : Array UInt16
   deriving Repr, BEq, Inhabited
 
-/-- Full prepared-query cache identity. Generated query modules evaluate this
-at generation time and embed the resulting hexadecimal digest as a string
-literal, keeping SHA-256 and its input construction off the execution path. -/
-def queryCacheKey (databaseContractHash queryContractHash sql : String) : String :=
-  Pg.Crypto.toHexLower <| Pg.Crypto.sha256
-    (databaseContractHash ++ "\n" ++ queryContractHash ++ "\n" ++ sql).toUTF8
+/-- The unique query name selects one contract within the database digest,
+even when multiple manifest entries have identical SQL. Generated modules
+embed this digest so hashing stays off the execution path. -/
+def queryCacheKey (databaseContractHash queryContractHash sql : String)
+    (queryName : String := "") : String :=
+  let fields := [databaseContractHash, queryContractHash, queryName, sql]
+  let material := String.join (fields.map fun field => s!"{field.utf8ByteSize}:{field}")
+  Pg.Crypto.toHexLower <| Pg.Crypto.sha256 material.toUTF8
+
+/-- PostgreSQL rejects overflow and underflow to zero when narrowing float8
+to float4. Explicit infinities, signed zeros and subnormals are valid. -/
+def narrowFloat4 (value : Float) : Except Error Float32 := do
+  let narrowed := value.toFloat32
+  if value.isFinite && narrowed.isInf then throw (.encode "float4 overflow")
+  if value != 0 && narrowed == 0 then throw (.encode "float4 underflow")
+  pure narrowed
+
+/-- The infallible wire encoder only accepts an already narrowed value. -/
+structure BinaryFloat4 where
+  value : Float32
+
+structure BinaryFloat8 where
+  value : Float
+
+instance : Pg.PgEncode BinaryFloat4 where
+  format := 1
+  typeOid := Pg.Oid.float4
+  encode v := some (Pg.Protocol.putUInt32 ByteArray.empty v.value.toBits)
+
+instance : Pg.PgEncode BinaryFloat8 where
+  format := 1
+  typeOid := Pg.Oid.float8
+  encode v := some (Pg.putInt64BE v.value.toBits.toInt64)
+
+/-- A container's text grammar cannot embed a binary parameter. Render the
+exact decimal instead of using Lean's fixed-precision `Float.toString`.
+For a negative binary exponent, m / 2^k = (m * 5^k) / 10^k. -/
+def floatComponentText (value : Float) : String := Id.run do
+  if value.isNaN then return "NaN"
+  let sign := if value.toBits >>> 63 == 0 then "" else "-"
+  if value.isInf then return sign ++ "Infinity"
+  if value == 0 then return sign ++ "0"
+  let (fraction, exponent) := value.abs.frExp
+  let m := (fraction.scaleB 53).toUInt64.toNat
+  if exponent ≥ 53 then return sign ++ toString (m * 2 ^ (exponent - 53).toNat)
+  let k := (53 - exponent).toNat
+  return sign ++ s!"{m * 5 ^ k}e-{k}"
+
+def float4ComponentText (value : Float) : Except Error String := do
+  pure (floatComponentText (← narrowFloat4 value).toFloat)
 
 structure CommandResult where
   tag : String
@@ -383,11 +427,15 @@ def option (codec : ResolvedCodec α) : ResolvedCodec (Option α) where
     | none => pure none
     | some bytes => some <$> codec.decode resolve resolved format (some bytes)
 
+private def checkDescriptor (codec : ResolvedCodec α) (resolved : ResolvedType) :
+    Except Error Unit := do
+  unless resolved.expected == codec.expected do
+    throw (.schemaDrift s!"codec does not describe {resolved.expected.key}")
+
 private def checkedResolved (codec : ResolvedCodec α) (resolve : TypeResolver)
     (ty : Pgx.TypeRef) : Except Error ResolvedType := do
   let resolved ← resolve ty.key
-  unless resolved.expected == codec.expected do
-    throw (.schemaDrift s!"codec does not describe {ty.key}")
+  codec.checkDescriptor resolved
   pure resolved
 
 /-- Render a non-NULL value through a resolved codec for embedding in a
@@ -437,6 +485,43 @@ def fromDecodeStringError : Except String α → Except Error α
   | .ok value => .ok value
   | .error message => .error (.decode message)
 
+private def splitFloatSign (s : String) : Bool × String :=
+  if s.startsWith "-" then (true, (s.drop 1).toString)
+  else if s.startsWith "+" then (false, (s.drop 1).toString)
+  else (false, s)
+
+/-- PostgreSQL prints the shortest decimal at the component's own width.
+Parsing through binary64 can double-round a float4, e.g. 7.038531e-26. -/
+private def parseFloat4 (value : String) : Except Error Float32 := do
+  let (negative, body) := splitFloatSign value
+  if body == "NaN" then return Float32.nan
+  if body == "Infinity" || body == "inf" then
+    return if negative then -Float32.inf else Float32.inf
+  let invalid := Error.decode "invalid float4 text"
+  -- Lean's natural number parser also permits digit separators.
+  if body.contains '_' then throw invalid
+  let (mantissa, exponent) ← match body.splitToList (fun c => c == 'e' || c == 'E') with
+    | [m] => pure (m, (0 : Int))
+    | [m, e] => do
+      let (neg, digits) := splitFloatSign e
+      let some n := digits.toNat? | throw invalid
+      pure (m, if neg then -Int.ofNat n else Int.ofNat n)
+    | _ => throw invalid
+  let (whole, fraction) ← match mantissa.splitOn "." with
+    | [i] => pure (i, "")
+    | [i, f] => pure (i, f)
+    | _ => throw invalid
+  let some digits := (whole ++ fraction).toNat? | throw invalid
+  let scale := exponent - Int.ofNat fraction.length
+  let parsed := Float32.ofScientific digits (scale < 0) scale.natAbs
+  if parsed.isInf then throw (.decode "float4 overflow")
+  if digits != 0 && parsed == 0 then throw (.decode "float4 underflow")
+  pure (if negative then -parsed else parsed)
+
+def decodeFloatComponentText (resolved : ResolvedType) (value : String) : Except Error Float := do
+  if resolved.oid == Pg.Oid.float4 then return (← parseFloat4 value).toFloat
+  fromDecodeStringError (Pg.parseFloat (value.replace "e+" "e"))
+
 /-- Render a built-in non-NULL value as text for a generated container codec. -/
 def encodeBuiltinText [Pg.PgEncode α] (value : α) : Except Error String := do
   unless Pg.PgEncode.format α == 0 do
@@ -481,17 +566,13 @@ def decodeBuiltin [Pg.PgDecode α] (catalog : ResolvedCatalog db)
 
 def encodeResolved (codec : ResolvedCodec α) (catalog : ResolvedCatalog db)
     (ty : Pgx.TypeRef) (value : α) : Except Error EncodedValue := do
-  let resolved ← catalog.resolveType ty.key
-  unless resolved.expected == codec.expected do
-    throw (.schemaDrift s!"codec does not describe {ty.key}")
-  codec.encode (fun key => catalog.resolveType key) resolved value
+  let resolved ← codec.checkedResolved catalog.resolveType ty
+  codec.encode catalog.resolveType resolved value
 
 def decodeResolved (codec : ResolvedCodec α) (catalog : ResolvedCatalog db)
     (ty : Pgx.TypeRef) (format : UInt16) (value : Option ByteArray) : Except Error α := do
-  let resolved ← catalog.resolveType ty.key
-  unless resolved.expected == codec.expected do
-    throw (.schemaDrift s!"codec does not describe {ty.key}")
-  codec.decode (fun key => catalog.resolveType key) resolved format value
+  let resolved ← codec.checkedResolved catalog.resolveType ty
+  codec.decode catalog.resolveType resolved format value
 
 /-- Encode through a generated built-in codec on the planned path.  Built-in
 encoders do not need an installation-local OID, so they avoid even the cached
@@ -521,6 +602,7 @@ otherwise row-owned span representation. -/
 def decodePlannedSpan (codec : ResolvedCodec α) (resolve : TypeResolver)
     (resolved : ResolvedType) (format : UInt16)
     (row : @& Pg.Protocol.DataRowSpans) (index : Nat) : Except Error α := do
+  codec.checkDescriptor resolved
   let some value := row.cell? index
     | throw (.queryDrift s!"generated decoder is missing result column {index}")
   codec.decode resolve resolved format value
@@ -594,21 +676,18 @@ theorem decodePlannedBuiltinSpanAt_eq_decodePlannedBuiltinSpan
   simp only [decodePlannedBuiltinSpanAt, decodePlannedBuiltinSpan,
     Pg.decodeDataRowValueAt_eq_decodeDataRowValue]
 
-/-- Encode through a generated codec using its already-resolved outer
-parameter descriptor.  The connection plan has already matched the descriptor
-to the generated spec; avoiding another full static-descriptor comparison is
-part of the planned path.  The resolver remains available for genuine nested
-container dependencies. -/
+/-- The plan checks the spec against the server. The supplied codec must
+also match the resolved parameter descriptor before it can encode. -/
 def encodePlanned (codec : ResolvedCodec α) (resolve : TypeResolver)
-    (resolved : ResolvedType) (value : α) : Except Error EncodedValue :=
+    (resolved : ResolvedType) (value : α) : Except Error EncodedValue := do
+  codec.checkDescriptor resolved
   codec.encode resolve resolved value
 
-/-- Decode through a generated codec using its already-resolved outer result
-descriptor.  The spec/plan association has already been checked on the cache
-path; nested container dependencies may still use `resolve`. -/
+/-- Check the codec against the resolved result descriptor before decoding. -/
 def decodePlanned (codec : ResolvedCodec α) (resolve : TypeResolver)
     (resolved : ResolvedType) (format : UInt16) (value : Option ByteArray) :
-    Except Error α :=
+    Except Error α := do
+  codec.checkDescriptor resolved
   codec.decode resolve resolved format value
 
 /-- Physical origin recorded once from a checked catalog. -/
@@ -705,7 +784,7 @@ structure QuerySpec (db : DatabaseDesc) (Params Row : Type)
   /-- Generation-time `queryCacheKey`. The empty default preserves manually
   authored source compatibility; generated specs always embed a nonempty key,
   while legacy/manual specs derive it on demand.  Supplying a nonempty manual
-  value asserts that it is the full database-contract/query-contract/SQL
+  value asserts that it is the full database-contract/query-contract/name/SQL
   identity, not merely a PostgreSQL statement name. -/
   cacheKey : String := ""
   params : Array ParamSpec

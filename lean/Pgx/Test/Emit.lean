@@ -247,22 +247,31 @@ private def shuffled : DatabaseIR := {
 private def generated : Except CodegenError GeneratedSources :=
   emitDatabase "app_db" fixture
 
+private def mixedFormatsQuery : QueryIR := {
+  name := "MixedFormats"
+  sql := "SELECT $1::int4 AS count, label::ext.citext FROM app.labels WHERE rank = $2"
+  sqlHash := "mixed-formats-v1"
+  params := #[
+    { position := 1, name := "count", ty := int4, nullable := true },
+    { position := 2, name := "rank", ty := int2, nullable := false }
+  ]
+  columns := #[
+    { name := "count", ty := int4, nullable := false },
+    { name := "label", ty := citext, nullable := true }
+  ]
+  cardinality := .many
+}
+
 private def binaryFormatFixture : DatabaseIR := {
   fixture with
   queries := fixture.queries ++ #[
-    {
-      name := "MixedFormats"
-      sql := "SELECT $1::int4 AS count, label::ext.citext FROM app.labels WHERE rank = $2"
-      sqlHash := "mixed-formats-v1"
+    mixedFormatsQuery,
+    { mixedFormatsQuery with
+      name := "RequiredCount"
       params := #[
-        { position := 1, name := "count", ty := int4, nullable := true },
+        { position := 1, name := "required", ty := int4, nullable := false },
         { position := 2, name := "rank", ty := int2, nullable := false }
       ]
-      columns := #[
-        { name := "count", ty := int4, nullable := false },
-        { name := "label", ty := citext, nullable := true }
-      ]
-      cardinality := .many
     },
     {
       name := "AllTextFormats"
@@ -881,7 +890,7 @@ def main : IO UInt32 := do
   let getUserSql :=
     "SELECT id, email, status\nFROM app.users WHERE id = $1 /* \"checked\" */"
   let getUserCacheKey :=
-    Pgx.Typed.queryCacheKey fixture.contractHash "get-user-v1" getUserSql
+    Pgx.Typed.queryCacheKey fixture.contractHash "get-user-v1" getUserSql "GetUser"
   assert! getUserCacheKey.length == 64
   assert! getUser.contents.contains s!"cacheKey := \"{getUserCacheKey}\""
   assert! !(getUser.contents.contains "Pgx.Typed.queryCacheKey")
@@ -988,6 +997,16 @@ def main : IO UInt32 := do
   assert! (rangeSources.schema.contents.splitOn "def idUInt64 (value : Row)").length == 2
   let some mixedFormats := binaryFormatSources.findModule? "AppDb.Queries.MixedFormats"
     | throw (IO.userError "missing generated MixedFormats module")
+  let some requiredCount := binaryFormatSources.findModule? "AppDb.Queries.RequiredCount"
+    | throw (IO.userError "missing generated RequiredCount module")
+  -- Same SQL and SQL hash, different manifest parameter names and nullability.
+  let key := Pgx.Typed.queryCacheKey binaryFormatFixture.contractHash
+    mixedFormatsQuery.sqlHash mixedFormatsQuery.sql (queryName := "MixedFormats")
+  let otherKey := Pgx.Typed.queryCacheKey binaryFormatFixture.contractHash
+    mixedFormatsQuery.sqlHash mixedFormatsQuery.sql (queryName := "RequiredCount")
+  assert! key != otherKey
+  assert! mixedFormats.contents.contains s!"cacheKey := \"{key}\""
+  assert! requiredCount.contents.contains s!"cacheKey := \"{otherKey}\""
   assert! mixedFormats.contents.contains
     "Option.map Pg.binaryInt32 params.count"
   assert! mixedFormats.contents.contains "Pg.binaryInt16 params.rank"
@@ -1053,6 +1072,13 @@ def main : IO UInt32 := do
   assert! isError (emitDatabase "AppDb" forgedDomainAst)
   assert! isError (emitDatabase "AppDb" forgedDomainValidation)
   assert! isError (emitDatabase "AppDb" forgedRelationValidation)
+  for sql in #["", " \n\t", ";;", "-- SELECT 1", "; /* outer /* inner */ */ ;"] do
+    let query : QueryIR := {
+      name := "Empty", sql, sqlHash := "empty", params := #[], columns := #[], cardinality := .execute
+    }
+    match emitDatabase "AppDb" { fixture with queries := #[query] } with
+    | .error (.malformedIR "query Empty" "SQL source is empty") => pure ()
+    | _ => panic! s!"expected empty SQL rejection: {repr sql}"
   assert! isError (emitDatabase "AppDb" forgedQueryPlan)
   assert! isError (emitDatabase "AppDb" forgedRowPreservedRelation)
   assert! isError (emitDatabase "AppDb" forgedRowPreservedWidening)

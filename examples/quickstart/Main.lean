@@ -1,3 +1,4 @@
+import Pgx.Cli
 import QuickstartDb
 
 /-!
@@ -10,6 +11,7 @@ it a fresh PostgreSQL URL and the declared migration paths.
 namespace Quickstart
 
 open Std.Async
+open Pgx.Cli (withConnection)
 
 private structure Options where
   url : String
@@ -47,17 +49,6 @@ private def typed! (context : String) (result : Except Pgx.Typed.Error α) : Asy
   | .ok value => pure value
   | .error error => fail s!"{context}: {error}"
 
-private def withConnection (config : Pg.ConnectConfig)
-    (body : Pg.Connection → Async α) : Async α := do
-  let conn ← Pg.connect config
-  try
-    let value ← body conn
-    conn.close
-    pure value
-  catch error =>
-    try conn.close catch _ => pure ()
-    throw error
-
 private def replayMigrations (conn : Pg.Connection) (paths : Array String) :
     Async Unit := do
   for path in paths do
@@ -65,9 +56,7 @@ private def replayMigrations (conn : Pg.Connection) (paths : Array String) :
     let _ ← pg! s!"apply migration {path}" (← conn.exec sql)
 
 private def runQuickstart (options : Options) : Async Unit := do
-  let config ← match Pg.ConnectConfig.parseUri options.url with
-    | .ok value => pure value
-    | .error error => fail s!"invalid PostgreSQL URL: {error}"
+  let config ← Pgx.Cli.readConfig options.url
   withConnection config fun raw => do
     replayMigrations raw options.migrations
     let _ ← pg! "insert example user" (← raw.exec

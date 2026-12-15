@@ -132,16 +132,24 @@ private def typed! (context : String) (result : Except Pgx.Typed.Error α) :
   | .ok value => pure value
   | .error error => throw (IO.userError s!"{context}: {error}")
 
-def findUser (raw : Pg.Connection) (id : Int64) :
+def findUser (checked : Pgx.Typed.CheckedConnection AppDb.database) (id : Int64) :
     Async (Option AppDb.Queries.GetUser.Row) := do
-  let checked ← typed! "attach AppDb" (← AppDb.attach raw)
   typed! "GetUser" (← AppDb.Queries.GetUser.run checked { id })
+
+def findUsers (config : Pg.ConnectConfig) (ids : Array Int64) :
+    Async (Array (Option AppDb.Queries.GetUser.Row)) := do
+  let raw ← Pg.connect config
+  try
+    let checked ← typed! "attach AppDb" (← AppDb.attach raw)
+    ids.mapM (findUser checked)
+  finally
+    raw.close
 ```
 
-The owner of `raw` remains responsible for closing it. Treat
-`CheckedConnection` as a capability tied to the installed session contract:
-do not mutate its session settings, deallocate its cached statements, or
-change the checked schema behind it.
+Attach once per physical connection and reuse the checked connection for
+every query. Its cache owns the prepared statement names on that session.
+Keep session settings, prepared statements, and the checked schema intact.
+Avoid creating temporary objects that could shadow checked relations.
 
 ## Trust boundary
 

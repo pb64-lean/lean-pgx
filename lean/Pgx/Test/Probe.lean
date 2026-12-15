@@ -312,8 +312,16 @@ def main : IO UInt32 := do
     ]
   }
   assert! isError (validateConfig { validConfig with queries := sparse })
-  let emptySql := validConfig.queries.map fun query => { query with sql := " \n\t" }
-  assert! isError (validateConfig { validConfig with queries := emptySql })
+  for sql in #[" \n\t", ";", ";; \x0b\x0c;", "-- SELECT 1", "/* SELECT 1 */",
+      "; -- comment\r; /* outer /* inner */ still a comment */ ;"] do
+    let query : QueryInput := { name := "Empty", sql, cardinality := .execute }
+    match validateConfig { validConfig with queries := #[query] } with
+    | .error (.invalidQuery "Empty" "SQL source is empty") => pure ()
+    | _ => panic! s!"empty SQL accepted: {repr sql}"
+  for sql in #["-- comment\rSELECT 1", "/* outer /* nested */ */ SELECT '--;'",
+      "; -- comment\n/* */ SELECT 1;"] do
+    let queries := validConfig.queries.map fun query => { query with sql }
+    assert! (validateConfig { validConfig with queries }).isOk
 
   let installed := #[("vector", "0.8.0"), ("citext", "1.6")]
   let resolvedPackages ← match packageConfig.resolvedExtensionCodecPackages installed with
@@ -459,6 +467,15 @@ def main : IO UInt32 := do
   assert! analyzeOuterJoinPlanJson innerPlan == .noOuterJoin
   assert! analyzeOuterJoinPlanJson leftPlan == .outerJoin
   assert! analyzeOuterJoinPlanJson fullPlan == .outerJoin
+  for strategy in #["Mixed", "Sorted", "Hashed"] do
+    let grouping := analyzeQueryPlanJson (
+      "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Strategy\":\"" ++ strategy ++ "\"," ++
+      "\"Grouping Sets\":[{\"Group Keys\":[[\"id\"],[]]}],\"Plans\":[" ++
+      "{\"Node Type\":\"Seq Scan\",\"Schema\":\"app\",\"Relation Name\":\"users\"}]}}]")
+    assert! grouping.outerJoins == .uncertain
+    assert! grouping.rowPreservedRelations.isEmpty
+  assert! analyzeOuterJoinPlanJson
+    "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Group Key\":[\"id\"]}}]" == .noOuterJoin
   let single := analyzeQueryPlanJson singleRelationPlan
   assert! single.outerJoins == .noOuterJoin
   assert! single.rowPreservedRelations == #[relation]

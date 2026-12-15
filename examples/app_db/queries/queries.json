@@ -50,6 +50,16 @@
       }
     ]
   },
+  "echo_floats.sql": {
+    "leanName": "EchoFloats",
+    "cardinality": "exactlyOne",
+    "parameters": [
+      {"position": 1, "name": "narrow", "nullable": true},
+      {"position": 2, "name": "wide", "nullable": false},
+      {"position": 3, "name": "samples", "nullable": false},
+      {"position": 4, "name": "singleSamples", "nullable": false}
+    ]
+  },
   "get_user_by_id.sql": {
     "leanName": "GetUserById",
     "cardinality": "exactlyOne",
@@ -117,6 +127,11 @@
   "prepare_retry.sql": {
     "leanName": "PrepareRetry",
     "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "rollup_users.sql": {
+    "leanName": "RollupUsers",
+    "cardinality": "many",
     "parameters": []
   },
   "put_type_sample.sql": {
