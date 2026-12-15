@@ -20,18 +20,18 @@ archive_override(
 bazel_dep(name = "pg-lean", version = "0.1.0", repo_name = "pg_lean")
 archive_override(
     module_name = "pg-lean",
-    urls = ["https://github.com/pb64-lean/pg-lean/archive/1fb600232f358251f1261ea315fbcbb9db533086.tar.gz"],
-    strip_prefix = "pg-lean-1fb600232f358251f1261ea315fbcbb9db533086",
-    integrity = "sha256-uOY7sHbKe6GWVsdbv2OGQp9rS2BTvQaW3qzsBxBW1kc=",
+    urls = ["https://github.com/pb64-lean/pg-lean/archive/dc138425b62265be0d54bbb117c569268622e065.tar.gz"],
+    strip_prefix = "pg-lean-dc138425b62265be0d54bbb117c569268622e065",
+    integrity = "sha256-WdqP/B+mnc0QE+L/VjoLFELPGFBZZVbokjfbsAt/WJ0=",
 )
 
 # The TLS dependency is pinned here because Bazel reads overrides from the root module.
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
-    urls = ["https://github.com/pb64-lean/tls13-lean/archive/0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0.tar.gz"],
-    strip_prefix = "tls13-lean-0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0",
-    integrity = "sha256-nDcnQ6pBtxPVM3OBnR0D76YA1uIoQozdz+IuwItGXzk=",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55.tar.gz"],
+    strip_prefix = "tls13-lean-54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55",
+    integrity = "sha256-zU7ZdcRKnd26J44qRSjyOKH4x+ksB2beKKK/hxHmDZg=",
 )
 
 # Development-only Lean toolchain; consumers remain free to register theirs.
