@@ -29,8 +29,17 @@ inductive Binary where
   | add | sub | eq | ne | lt | le | gt | ge | and | or
   deriving Repr, BEq, DecidableEq
 
+/-- A quoted type identifier never denotes a SQL keyword, even when its
+spelling is identical to one. -/
+structure TypePart where
+  value : String
+  quoted : Bool
+  deriving Repr, BEq, DecidableEq
+
+instance : Coe String TypePart := ⟨fun value => ⟨value, false⟩⟩
+
 structure TypeName where
-  parts : List String
+  parts : List TypePart
   modifiers : List String := []
   deriving Repr, BEq, DecidableEq
 
@@ -139,12 +148,18 @@ def modifiers : List String → List Token → Option (List Token)
         | _, _ => none
       body (first :: rest) tokens
 
+def typeParts : List TypePart → List Token → Option (List Token)
+  | part :: parts, .word actual quoted :: rest => do
+      guard (part = ⟨actual, quoted⟩)
+      if parts.isEmpty then some rest else typeParts parts (← symbol "." rest)
+  | _, _ => none
+
 def typeName (target : TypeName) (tokens : List Token) : Option (List Token) := do
-  let direct := name target.parts tokens
+  let direct := typeParts target.parts tokens
   let alias := match target.parts with
-    | ["pg_catalog", "varchar"] => keyword "character" tokens >>= keyword "varying"
-    | ["pg_catalog", "bpchar"] => keyword "character" tokens
-    | ["pg_catalog", "float8"] => keyword "double" tokens >>= keyword "precision"
+    | [⟨"pg_catalog", false⟩, ⟨"varchar", false⟩] => keyword "character" tokens >>= keyword "varying"
+    | [⟨"pg_catalog", false⟩, ⟨"bpchar", false⟩] => keyword "character" tokens
+    | [⟨"pg_catalog", false⟩, ⟨"float8", false⟩] => keyword "double" tokens >>= keyword "precision"
     | _ => none
   modifiers target.modifiers (← direct.or alias)
 

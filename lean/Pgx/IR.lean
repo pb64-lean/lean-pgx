@@ -96,6 +96,8 @@ structure DomainConstraintIR where
   name : String
   source : String
   expression : Pgx.Constraint.TruthExpr
+  /-- Catalog types referenced by the CHECK, including unqualified cast targets. -/
+  typeDependencies : Array TypeKey := #[]
   validated : Bool := true
   deriving Repr, BEq, Inhabited
 
@@ -113,6 +115,10 @@ structure DomainIR where
   constraints : Array String := #[]
   localConstraints : Array DomainConstraintIR := #[]
   deriving Repr, BEq, Inhabited
+
+/-- Raw CHECKs are known before any of their expressions are typechecked. -/
+def DomainIR.hasChecks (domain : DomainIR) : Bool :=
+  !domain.constraints.isEmpty || !domain.localConstraints.isEmpty
 
 inductive RelationKind where
   | table
@@ -375,6 +381,9 @@ structure ConstraintIR where
   /-- Typed local expression for `.check`; cross-row and non-check kinds keep
   this field empty and are never misrepresented as row predicates. -/
   localExpression : Option Pgx.Constraint.TruthExpr := none
+  /-- Schema-qualified CHECK dependencies retained even when the deparser
+  omits the schema of a visible type. -/
+  typeDependencies : Array TypeKey := #[]
   enforced : Bool := true
   validated : Bool := true
   deferrable : Bool := false
@@ -477,9 +486,9 @@ structure QueryColumnIR where
   value and then locally validated/refined. -/
   logicalType : Option TypeRef := none
   nullable : Bool
-  /-- The result was conservatively made nullable because plan inspection
-  found an outer join or could not rule one out.  Such a cell does not prove
-  that any source row exists, even when its catalog column was nullable. -/
+  /-- The result was conservatively made nullable because the plan may
+  synthesize NULLs or a child row may lack a parent NOT NULL constraint.
+  Such a cell cannot establish the source relation's row refinements. -/
   nullWidened : Bool := false
   origin : Option ColumnKey := none
   collation : Option CollationKey := none
@@ -723,7 +732,7 @@ private partial def truthExprAtom : Pgx.Constraint.TruthExpr → String
 
 private def domainConstraintAtom (value : DomainConstraintIR) : String :=
   atom value.name ++ atom value.source ++ atom (truthExprAtom value.expression) ++
-    boolAtom value.validated
+    arrayAtom typeKeyAtom value.typeDependencies ++ boolAtom value.validated
 
 private def domainAtom (value : DomainIR) : String :=
   typeKeyAtom value.key ++ typeRefAtom value.base ++ boolAtom value.notNull ++
@@ -766,7 +775,7 @@ private def constraintAtom (value : ConstraintIR) : String :=
   relationKeyAtom value.relation ++ atom value.name ++ atom value.kind.tag ++
     arrayAtom id value.columns ++ optionAtom relationKeyAtom value.referencedRelation ++
     arrayAtom id value.referencedColumns ++ optionAtom atom value.expression ++
-    optionAtom truthExprAtom value.localExpression ++
+    optionAtom truthExprAtom value.localExpression ++ arrayAtom typeKeyAtom value.typeDependencies ++
     boolAtom value.enforced ++ boolAtom value.validated ++
     boolAtom value.deferrable ++ boolAtom value.initiallyDeferred ++
     optionAtom constraintKeyAtom value.parent ++ boolAtom value.isLocal ++
@@ -859,10 +868,14 @@ private def exclusionElementLess
   | .gt => false
   | .eq => compare (exclusionElementAtom left) (exclusionElementAtom right) == Ordering.lt
 
+def canonicalTypeDependencies (keys : Array TypeKey) : Array TypeKey :=
+  sortByAtom typeKeyAtom keys
+
 private def normalizeDomain (domain : DomainIR) : DomainIR :=
   { domain with
     constraints := sortByAtom id domain.constraints
-    localConstraints := sortByAtom domainConstraintAtom domain.localConstraints }
+    localConstraints := sortByAtom domainConstraintAtom (domain.localConstraints.map fun check =>
+      { check with typeDependencies := canonicalTypeDependencies check.typeDependencies }) }
 
 private def normalizeRelation (relation : RelationIR) : RelationIR :=
   { relation with columns := relation.columns.toList.mergeSort relationColumnLess |>.toArray }
@@ -884,6 +897,7 @@ private def normalizePackage (value : ExtensionCodecPackageIR) : ExtensionCodecP
 
 private def normalizeConstraint (value : ConstraintIR) : ConstraintIR :=
   { value with
+    typeDependencies := canonicalTypeDependencies value.typeDependencies
     foreignKeyDeleteSetColumns :=
       sortByAtom id value.foreignKeyDeleteSetColumns
     exclusionElements :=

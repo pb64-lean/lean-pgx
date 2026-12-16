@@ -7,7 +7,7 @@ package(default_visibility = ["//visibility:private"])
 lean_library(
     name = "cli",
     srcs = ["Cli.lean"],
-    deps = ["@pg_lean//:pg_lean"],
+    deps = ["//lean/Pgx/Codegen:sql", "@pg_lean//:pg_lean"],
     strip_module_prefix = "lean",
     visibility = [
         "//examples/app_db:__pkg__",
@@ -38,6 +38,14 @@ lean_library(
         "//lean/Pgx/IR:core",
         "@pg_lean//:pg_lean",
     ],
+    strip_module_prefix = "lean",
+    visibility = ["//lean:internal"],
+)
+
+lean_library(
+    name = "check_dependencies",
+    srcs = ["CheckDependencies.lean"],
+    deps = [":ir"],
     strip_module_prefix = "lean",
     visibility = ["//lean:internal"],
 )

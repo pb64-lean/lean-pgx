@@ -55,24 +55,45 @@ private def startsWithDigit (source : String) : Bool :=
   | c :: _ => isAsciiDigit c
   | [] => false
 
-/-- Lean parser keywords and common command tokens.  Generated spellings that
-hit this list receive a readable suffix rather than relying on quoted names. -/
+/-- Lean 4.35's alphanumeric parser tokens and common command tokens.
+Generated spellings that hit this list receive a readable suffix. -/
 def reserved : Array String := #[
-  "abbrev", "axiom", "by", "class", "def", "deriving", "do", "else",
-  "end", "example", "export", "extends", "for", "forall", "from", "fun",
-  "if", "import", "in", "include", "inductive", "infix", "infixl",
-  "infixr", "instance", "let", "macro", "match", "mutual", "namespace",
-  "notation", "opaque", "open", "partial", "private", "protected",
-  "public", "section", "set_option", "structure", "syntax", "termination_by",
-  "theorem", "then", "universe", "variable", "where", "with"
+  "Prop", "Sort", "StateRefT", "Type", "abbrev", "at", "attribute", "axiom",
+  "bif", "break", "by", "calc", "catch", "class", "coinductive", "continue",
+  "def", "deriving", "do", "dsimproc", "elab", "else", "end", "example",
+  "exists", "export", "extends", "finally", "for", "forall", "from", "fun",
+  "generalizing", "have", "haveI", "hiding", "idbg", "if", "import", "in",
+  "include", "inductive", "inferInstanceAs", "infix", "infixl", "infixr",
+  "initialize", "instance", "let", "letI", "local", "logNamedError",
+  "logNamedErrorAt", "logNamedWarning", "logNamedWarningAt", "macro", "match",
+  "matches", "meta", "mut", "mutual", "namespace", "nofun", "nomatch",
+  "noncomputable", "nonrec", "notation", "omit", "opaque", "open", "partial",
+  "postfix", "prefix", "private", "protected", "public", "recall", "renaming",
+  "repeat", "reprove", "return", "scoped", "seal", "section", "set_option",
+  "show", "simproc", "sorry", "structure", "suffices", "syntax", "termination_by",
+  "then", "theorem", "throwError", "throwErrorAt", "throwNamedError",
+  "throwNamedErrorAt", "try", "universe", "unless", "unsafe", "unseal", "until",
+  "using", "variable", "where", "while", "with"
 ]
 
-private def avoidReserved (fallback source : String) : String :=
+private def validStart (fallback source : String) : String :=
   let source := if source.isEmpty then fallback else source
-  let source := if startsWithDigit source then "n" ++ source else source
+  if startsWithDigit source then "n" ++ source else source
+
+/-- Lean accepts keywords such as `Type` in any segment of a dotted name. -/
+def qualifiedModuleSegment (source : String) (fallback : String := "Generated") : String :=
+  validStart fallback (capitalizeWords source)
+
+/-- Query names always follow `.Queries.`. Preserve the spelling declared by
+the manifest and Bazel. -/
+def queryModuleStem (source : String) : String :=
+  qualifiedModuleSegment source "Query"
+
+private def avoidReserved (fallback source : String) : String :=
+  let source := validStart fallback source
   if reserved.contains source then source ++ "_value" else source
 
-/-- Produce a declaration/module-style identifier. -/
+/-- Produce a declaration or standalone module identifier. -/
 def upperCamel (source : String) (fallback : String := "Generated") : String :=
   avoidReserved fallback (capitalizeWords source)
 

@@ -1,4 +1,5 @@
 import Pgx.IR
+import Pgx.CheckDependencies
 
 /-!
 # Versioned PostgreSQL probe adapters
@@ -99,7 +100,7 @@ def constraintCatalogSql (adapter : Adapter) : String :=
   "CASE WHEN con.contype = 'f' THEN con.confmatchtype::text END, " ++
   "CASE WHEN con.contype = 'f' THEN con.confupdtype::text END, " ++
   "CASE WHEN con.contype = 'f' THEN con.confdeltype::text END, " ++
-  "COALESCE(i.indnullsnotdistinct, false)::text " ++
+  "COALESCE(i.indnullsnotdistinct, false)::text, " ++ CheckDependencies.sql "con" ++ " " ++
   "FROM pg_catalog.pg_constraint AS con " ++
   "JOIN pg_catalog.pg_class AS c ON c.oid = con.conrelid " ++
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = c.relnamespace " ++

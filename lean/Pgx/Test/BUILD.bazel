@@ -1,4 +1,4 @@
-"""Pure lean-pgx tests."""
+"""Pure lean-pgx tests and live probe fixtures."""
 
 load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library", "lean_test")
 
@@ -164,6 +164,15 @@ lean_test(
     strip_module_prefix = "lean",
 )
 
+lean_library(
+    name = "live_probe",
+    srcs = ["LiveProbe.lean"],
+    testonly = True,
+    deps = ["//lean/Pgx:cli", "//lean/Pgx/Codegen:probe", "//lean/Pgx/Typed:catalog"],
+    strip_module_prefix = "lean",
+    visibility = ["//examples/app_db:__pkg__"],
+)
+
 lean_test(
     name = "compatibility_test",
     srcs = ["Compatibility.lean"],
@@ -217,5 +226,12 @@ lean_test(
     name = "cli_test",
     srcs = ["Cli.lean"],
     deps = ["//lean/Pgx:cli"],
+    strip_module_prefix = "lean",
+)
+
+lean_test(
+    name = "sql_test",
+    srcs = ["Sql.lean"],
+    deps = ["//lean/Pgx/Codegen:sql"],
     strip_module_prefix = "lean",
 )

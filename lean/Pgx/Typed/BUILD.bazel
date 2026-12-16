@@ -91,6 +91,7 @@ lean_library(
     name = "catalog",
     srcs = ["Catalog.lean"],
     deps = [
+        "//lean/Pgx:check_dependencies",
         ":descriptors",
         ":catalog_contract",
         ":session",

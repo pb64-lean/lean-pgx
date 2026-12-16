@@ -7,7 +7,7 @@ package(default_visibility = ["//visibility:private"])
 lean_library(
     name = "adapter",
     srcs = ["Adapter.lean"],
-    deps = ["//lean/Pgx:ir"],
+    deps = ["//lean/Pgx:check_dependencies", "//lean/Pgx:ir"],
     strip_module_prefix = "lean",
     visibility = ["//lean:internal"],
 )

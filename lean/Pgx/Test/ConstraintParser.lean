@@ -351,6 +351,58 @@ def main : IO Unit := do
     parseTableCheck users #[status] #[trimmed, email, checked, wideInt]
       "CHECK (age::app.wide_int IS NOT NULL)"
 
+  -- pg_get_constraintdef can omit the schema of a visible domain. Quoting
+  -- keeps the identifier distinct from the SQL keyword for pg_catalog.int4.
+  let integerDomain : DomainIR := {
+    key := { schema := "app", name := "integer", kind := .domain }
+    base := base "int4"
+    notNull := false
+  }
+  assert! (parseTableCheckForEmission users #[] #[integerDomain]
+    "CHECK (age::\"integer\" IS NOT NULL)").isOk
+  let publicDomain := { integerDomain with
+    key := { integerDomain.key with schema := "public" }
+    constraints := #["CHECK (VALUE > 0)"] }
+  let source := "CHECK (age::\"integer\" IS NOT NULL)"
+  -- The visible type can be outside the selected schemas. Never fall back
+  -- to the identically named, unconstrained domain retained in the IR.
+  let live : Options := { visibleTypes := some #[publicDomain.key] }
+  expectCategory .unsupportedType <|
+    parseTableCheckForEmission users #[] #[integerDomain] source live
+  assert! (parseTableCheckForEmission users #[] #[integerDomain]
+    "CHECK (age::app.\"integer\" IS NOT NULL)" live).isOk
+  let db : DatabaseIR := {
+    serverMajor := 18, session := { searchPath := #["public", "app", "pg_catalog"] }
+    schemas := #[⟨"app"⟩, ⟨"public"⟩], domains := #[integerDomain, publicDomain]
+    enums := #[], relations := #[users], constraints := #[], indexes := #[], queries := #[]
+  }
+  -- Raw checks must suffice even before the target's expression is parsed.
+  expectCategory .unsafeCast <| parseTableCheckForEmission users #[] db.domains source (.forDatabase db)
+  let appFirst := { db with session := { searchPath := #["app", "public"] } }
+  assert! (parseTableCheckForEmission users #[] db.domains source (.forDatabase appFirst)).isOk
+  let withPositiveCheck (domain : DomainIR) : IO DomainIR := do
+    let .ok positive := parseDomainCheck domain #[] #[domain] "CHECK (VALUE > 0)"
+      | throw (IO.userError "failed to parse the integer domain check")
+    pure { domain with localConstraints := #[{
+      name := domain.key.name ++ "_check", source := positive.source, expression := positive.expression
+    }] }
+  let shadow ← withPositiveCheck { integerDomain with key := { integerDomain.key with name := "int4" } }
+  let integerDomain ← withPositiveCheck integerDomain
+  for target in ["\"integer\"", "app.\"integer\"", "\"app\".\"integer\""] do
+    expectDiagnostic .unsafeCast 10
+      "cast into domain app.integer (domain) may enforce CHECK constraints" <|
+      parseTableCheckForEmission users #[] #[integerDomain]
+        s!"CHECK (age::{target} IS NOT NULL)"
+  for target in ["integer", "INTEGER", "pg_catalog.\"int4\"", "\"pg_catalog\".int4"] do
+    assert! (parseTableCheckForEmission users #[] #[integerDomain]
+      s!"CHECK (age::{target} IS NOT NULL)").isOk
+  expectCategory .unsupportedType <| parseTableCheck users #[] #[]
+    "CHECK (age::\"integer\" IS NOT NULL)"
+  expectCategory .ambiguousIdentifier <| parseTableCheck users #[] #[shadow]
+    "CHECK (age::int4 IS NOT NULL)"
+  expectCategory .unsafeCast <| parseTableCheck users #[] #[shadow]
+    "CHECK (age::\"int4\" IS NOT NULL)"
+
   let safeDomainWrap ← match parseTableCheck users #[status] #[trimmed, email, checked]
       "CHECK (display_name::app.trimmed_text IS NOT NULL)" with
     | .ok parsed => pure parsed

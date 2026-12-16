@@ -134,13 +134,23 @@ inductive OuterJoinAnalysis where
   | uncertain
   deriving Repr, BEq, DecidableEq, Inhabited
 
+structure ReturningPlan where
+  operation : String
+  target : Pgx.RelationKey
+  targetAlias : String
+  output : Array String
+  deriving Repr, BEq, Inhabited
+
+/-- Strict (ancestor, descendant) pairs, including indirect inheritance. -/
+abbrev Inheritance := Array (Pgx.RelationKey × Pgx.RelationKey)
+
 /-- Conservative facts recovered from one fully recognized generic plan.
-`rowPreservedRelations` contains only base relations with exactly one scan
-occurrence and is empty whenever an outer join is present or analysis is
-uncertain. -/
+`rowPreservedRelations` requires one scan of the relation and no scans of
+its descendants. Outer joins or uncertain analysis leave it empty. -/
 structure QueryPlanAnalysis where
   outerJoins : OuterJoinAnalysis
   rowPreservedRelations : Array Pgx.RelationKey := #[]
+  returning : Option ReturningPlan := none
   deriving Repr, BEq, Inhabited
 
 private def sqlLiteral (value : String) : String :=
@@ -410,8 +420,8 @@ def validateConfig (config : Config) : Except Error Unit := do
       throw (.invalidConfig "query names must not be empty")
     if queryNames.contains query.name then
       throw (.invalidConfig s!"query name {query.name} is duplicated")
-    unless hasSqlToken query.sql do
-      throw (.invalidQuery query.name "SQL source is empty")
+    (validateSql query.sql (standardStrings := config.session.standardConformingStrings)).mapError
+      (.invalidQuery query.name ·)
     validateParameterInput query
     queryNames := queryNames.push query.name
 
@@ -479,6 +489,7 @@ def validateExtensionCodecOwnership
 private structure CatalogType where
   oid : UInt32
   key : Pgx.TypeKey
+  visible : Bool
   base : Option Pgx.TypeRef
   elementOid : Option UInt32
   delimiter : String
@@ -493,7 +504,6 @@ private structure CatalogRelation where
   oid : UInt32
   ir : Pgx.RelationIR
   attnums : Array UInt16 := #[]
-  attributeNotNull : Array Bool := #[]
   deriving Inhabited
 
 private structure CatalogConstraint where
@@ -532,6 +542,7 @@ private structure CatalogSnapshot where
   ranges : Array Pgx.RangeIR
   multiranges : Array Pgx.MultirangeIR
   relations : Array CatalogRelation
+  inheritance : Inheritance
   views : Array Pgx.ViewIR
   routines : Array Pgx.RoutineIR
   constraints : Array Pgx.ConstraintIR
@@ -575,6 +586,11 @@ private def typeRefByOid (types : Array CatalogType) (context : String)
   let some value := typeByOid? types oid
     | throw (.catalog s!"{context}: OID {oid} does not identify a catalog type")
   pure { key := value.key, typmod }
+
+private def checkTypesByOid (types : Array CatalogType) (oids : String) :=
+  CheckDependencies.resolve oids fun value => do
+    let context := "read CHECK type dependencies"
+    typeRefByOid types context (← parseUInt32 context value)
 
 private def operatorKeyByOperandOids (types : Array CatalogType)
     (context schema name : String) (leftOid rightOid : UInt32) :
@@ -628,7 +644,8 @@ private def typeCatalogSql : String :=
   "CASE WHEN t.typtype = 'd' AND t.typtypmod <> -1 THEN t.typtypmod::text ELSE NULL END, " ++
   "t.typnotnull::text, t.typdefault, NULLIF(t.typelem, 0)::text, " ++
   "t.typdelim::text, NULLIF(t.typrelid, 0)::text, " ++
-  "COALESCE(coll.collisdeterministic, true)::text, cns.nspname, coll.collname " ++
+  "COALESCE(coll.collisdeterministic, true)::text, cns.nspname, coll.collname, " ++
+  "pg_catalog.pg_type_is_visible(t.oid)::text " ++
   "FROM pg_catalog.pg_type AS t " ++
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = t.typnamespace " ++
   "LEFT JOIN pg_catalog.pg_type AS bt ON bt.oid = NULLIF(t.typbasetype, 0) " ++
@@ -674,7 +691,8 @@ private def parseCatalogType (row : Array (Option ByteArray)) : Except Error Cat
     | some schema, some name => pure (some { schema, name })
     | _, _ => throw (.catalog s!"{context}: incomplete type collation identity")
   pure {
-    oid, key := { schema, name, kind }, base, elementOid, delimiter,
+    oid, key := { schema, name, kind }, visible := ← parseBool context (← cell context row 16)
+    base, elementOid, delimiter,
     relationOid, notNull, defaultExpr, collationDeterministic, collation
   }
 
@@ -1071,7 +1089,7 @@ private def loadEnums (conn : Pg.Connection) (schemas : Array String)
     pure (.ok enums)
 
 private def loadDomains (conn : Pg.Connection) (schemas : Array String)
-    (types : Array CatalogType) (enums : Array Pgx.EnumIR) :
+    (types : Array CatalogType) (enums : Array Pgx.EnumIR) (options : ConstraintParser.Options) :
     Async (Except Error (Array Pgx.DomainIR)) := do
   let mut domains : Array Pgx.DomainIR := #[]
   for ty in types do
@@ -1096,7 +1114,8 @@ private def loadDomains (conn : Pg.Connection) (schemas : Array String)
     "(EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS dep " ++
     "WHERE dep.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass " ++
     "AND dep.objid = c.oid " ++
-    "AND dep.refclassid = 'pg_catalog.pg_operator'::pg_catalog.regclass))::text " ++
+    "AND dep.refclassid = 'pg_catalog.pg_operator'::pg_catalog.regclass))::text, " ++
+    CheckDependencies.sql "c" ++ " " ++
     "FROM pg_catalog.pg_type AS t " ++
     "JOIN pg_catalog.pg_constraint AS c ON c.contypid = t.oid " ++
     "WHERE c.contype = 'c' " ++
@@ -1104,8 +1123,11 @@ private def loadDomains (conn : Pg.Connection) (schemas : Array String)
   match ← queryOne conn "read domain constraints" sql with
   | .error error => pure (.error error)
   | .ok rows =>
+    -- A cast in one domain may target another domain created later. Record
+    -- all raw definitions before admitting any expression, including cycles.
+    let mut pending : Array (Nat × String × String × Bool × Bool × Bool × Array Pgx.TypeKey) := #[]
     for row in rows.rows do
-      let parsed : Except Error (UInt32 × String × String × Bool × Bool × Bool) := do
+      let parsed : Except Error (UInt32 × String × String × Bool × Bool × Bool × Array Pgx.TypeKey) := do
         pure (← parseUInt32 "read domain constraints"
             (← cell "read domain constraints" row 0),
           ← cell "read domain constraints" row 1,
@@ -1115,40 +1137,42 @@ private def loadDomains (conn : Pg.Connection) (schemas : Array String)
           ← parseBool "read domain constraints"
             (← cell "read domain constraints" row 4),
           ← parseBool "read domain constraints"
-            (← cell "read domain constraints" row 5))
+            (← cell "read domain constraints" row 5),
+          ← checkTypesByOid types (← cell "read domain constraints" row 6))
       match parsed with
       | .error error => return .error error
       | .ok (oid, name, definition, validated, functionDependency,
-          operatorDependency) =>
+          operatorDependency, typeDependencies) =>
         let some ty := typeByOid? types oid
           | return .error (.catalog s!"domain constraint refers to missing type OID {oid}")
         if schemas.contains ty.key.schema then
           let some index := domains.findIdx? (fun value => value.key == ty.key)
             | return .error (.catalog s!"constraint refers to non-domain type {ty.key}")
           let value := domains[index]!
-          match validateLocalConstraintDependencies ty.key.display name definition
-              functionDependency operatorDependency with
-          | .error error => return .error error
-          | .ok () => pure ()
-          let parsedDefinition ← match
-              ConstraintParser.parseDomainCheck value enums domains definition with
-            | .ok parsed => pure parsed
-            | .error diagnostic =>
-                return .error (.unsupportedConstraint ty.key.display name definition diagnostic)
-          match validateConstraintValidationMetadata ty.key.display name validated
-              parsedDefinition.validated with
-          | .error error => return .error error
-          | .ok () => pure ()
           domains := domains.set! index {
-            value with
-              constraints := value.constraints.push definition
-              localConstraints := value.localConstraints.push {
-                name
-                source := definition
-                expression := parsedDefinition.expression
-                validated
-              }
+            value with constraints := value.constraints.push definition
           }
+          pending := pending.push (index, name, definition, validated,
+            functionDependency, operatorDependency, typeDependencies)
+    for (index, name, definition, validated, functionDependency, operatorDependency, typeDependencies) in pending do
+      let value := domains[index]!
+      match validateLocalConstraintDependencies value.key.display name definition
+          functionDependency operatorDependency with
+      | .error error => return .error error
+      | .ok () => pure ()
+      let parsed ← match
+          ConstraintParser.parseDomainCheck value enums domains definition options with
+        | .ok parsed => pure parsed
+        | .error diagnostic =>
+            return .error (.unsupportedConstraint value.key.display name definition diagnostic)
+      match validateConstraintValidationMetadata value.key.display name validated parsed.validated with
+      | .error error => return .error error
+      | .ok () => pure ()
+      domains := domains.set! index {
+        value with localConstraints := value.localConstraints.push {
+          name, source := definition, expression := parsed.expression, validated, typeDependencies
+        }
+      }
     pure (.ok domains)
 
 private def relationCatalogSql : String :=
@@ -1158,16 +1182,35 @@ private def relationCatalogSql : String :=
   "WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') " ++
   "ORDER BY ns.nspname, c.relname"
 
+-- A child outside the configured schemas can still supply a parent column.
+private def loadInheritance (conn : Pg.Connection) : Async (Except Error Inheritance) := do
+  let context := "read pg_inherits"
+  let sql :=
+    "WITH RECURSIVE descendants(parent, child) AS (" ++
+    "SELECT inhparent, inhrelid FROM pg_catalog.pg_inherits " ++
+    "UNION SELECT d.parent, i.inhrelid FROM descendants d " ++
+    "JOIN pg_catalog.pg_inherits i ON i.inhparent = d.child) " ++
+    "SELECT pn.nspname, p.relname, cn.nspname, c.relname FROM descendants d " ++
+    "JOIN pg_catalog.pg_class p ON p.oid = d.parent " ++
+    "JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace " ++
+    "JOIN pg_catalog.pg_class c ON c.oid = d.child " ++
+    "JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace " ++
+    "WHERE p.relkind IN ('r', 'p', 'f')"
+  match ← queryOne conn context sql with
+  | .error error => pure (.error error)
+  | .ok rows => pure (rows.rows.mapM fun row => do
+      pure ({ schema := ← cell context row 0, name := ← cell context row 1 },
+            { schema := ← cell context row 2, name := ← cell context row 3 }))
+
 private def columnCatalogSql : String :=
   "SELECT c.oid::text, a.attname, a.attnum::text, a.atttypid::text, " ++
   "CASE WHEN a.atttypmod = -1 THEN NULL ELSE a.atttypmod::text END, " ++
-  "a.attnotnull::text, t.typnotnull::text, " ++
+  "a.attnotnull::text, " ++
   "(a.attidentity <> '')::text, (a.attgenerated <> '')::text, " ++
   "pg_catalog.pg_get_expr(ad.adbin, ad.adrelid, true), " ++
   "cns.nspname, coll.collname, COALESCE(coll.collisdeterministic, true)::text " ++
   "FROM pg_catalog.pg_class AS c " ++
   "JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid " ++
-  "JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid " ++
   "LEFT JOIN pg_catalog.pg_attrdef AS ad " ++
   "ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum " ++
   "LEFT JOIN pg_catalog.pg_collation AS coll ON coll.oid = NULLIF(a.attcollation, 0) " ++
@@ -1202,7 +1245,7 @@ private def loadRelations (conn : Pg.Connection) (schemas : Array String)
     | .ok columnRows =>
       for row in columnRows.rows do
         let parsed : Except Error
-            (UInt32 × UInt16 × Pgx.RelationColumnIR × Bool) := do
+            (UInt32 × UInt16 × Pgx.RelationColumnIR) := do
           let relationOid ← parseUInt32 "read pg_attribute"
             (← cell "read pg_attribute" row 0)
           let name ← cell "read pg_attribute" row 1
@@ -1215,17 +1258,15 @@ private def loadRelations (conn : Pg.Connection) (schemas : Array String)
             | some value => some <$> parseInt32 "read pg_attribute" value
           let attributeNotNull ← parseBool "read pg_attribute"
             (← cell "read pg_attribute" row 5)
-          let domainNotNull ← parseBool "read pg_attribute"
-            (← cell "read pg_attribute" row 6)
           let identity ← parseBool "read pg_attribute"
-            (← cell "read pg_attribute" row 7)
+            (← cell "read pg_attribute" row 6)
           let generated ← parseBool "read pg_attribute"
-            (← cell "read pg_attribute" row 8)
-          let defaultExpr ← cell? "read pg_attribute" row 9
-          let collationSchema ← cell? "read pg_attribute" row 10
-          let collationName ← cell? "read pg_attribute" row 11
+            (← cell "read pg_attribute" row 7)
+          let defaultExpr ← cell? "read pg_attribute" row 8
+          let collationSchema ← cell? "read pg_attribute" row 9
+          let collationName ← cell? "read pg_attribute" row 10
           let collationDeterministic ← parseBool "read pg_attribute"
-            (← cell "read pg_attribute" row 12)
+            (← cell "read pg_attribute" row 11)
           let collation ← match collationSchema, collationName with
             | none, none => pure none
             | some schema, some name => pure (some { schema, name })
@@ -1235,16 +1276,18 @@ private def loadRelations (conn : Pg.Connection) (schemas : Array String)
             name
             ordinal := 0
             ty
-            nullable := !(attributeNotNull || domainNotNull)
+            -- Domain NOT NULL applies at conversion. An already-typed
+            -- expression (such as an empty scalar subquery) can still be NULL.
+            nullable := !attributeNotNull
             identity
             generated
             defaultExpr
             collation
             collationDeterministic
-          }, attributeNotNull)
+          })
         match parsed with
         | .error error => return .error error
-        | .ok (relationOid, attnum, column, attributeNotNull) =>
+        | .ok (relationOid, attnum, column) =>
           match relations.findIdx? (fun relation => relation.oid == relationOid) with
           | none => pure () -- A relation outside the configured schemas.
           | some index =>
@@ -1254,7 +1297,6 @@ private def loadRelations (conn : Pg.Connection) (schemas : Array String)
               relation with
               ir := { relation.ir with columns := relation.ir.columns.push logicalColumn }
               attnums := relation.attnums.push attnum
-              attributeNotNull := relation.attributeNotNull.push attributeNotNull
             }
       pure (.ok relations)
 
@@ -1329,20 +1371,23 @@ private def loadConstraints (conn : Pg.Connection)
     (types : Array CatalogType)
     (indexes : Array CatalogIndex)
     (enums : Array Pgx.EnumIR)
-    (domains : Array Pgx.DomainIR) :
+    (domains : Array Pgx.DomainIR)
+    (options : ConstraintParser.Options) :
     Async (Except Error (Array Pgx.ConstraintIR)) := do
   match ← queryOne conn "read pg_constraint" adapter.constraintCatalogSql with
   | .error error => pure (.error error)
   | .ok rows =>
     let mut constraints : Array CatalogConstraint := #[]
     for row in rows.rows do
-      let parsed : Except Error CatalogConstraint := do
+      let parsed : Except Error (Option CatalogConstraint) := do
         let oid ← parseUInt32 "read pg_constraint"
           (← cell "read pg_constraint" row 0)
         let relation : Pgx.RelationKey := {
           schema := ← cell "read pg_constraint" row 1
           name := ← cell "read pg_constraint" row 2
         }
+        let some catalogRelation := relationByKey? relations relation
+          | return none -- Outside the configured schemas.
         let name ← cell "read pg_constraint" row 3
         let kind ← parseConstraintKind adapter "read pg_constraint"
           (← cell "read pg_constraint" row 4)
@@ -1414,14 +1459,13 @@ private def loadConstraints (conn : Pg.Connection)
             else pure .noAction
         let nullsNotDistinct ← parseBool "read pg_constraint"
           (← cell "read pg_constraint" row 26)
+        let typeDependencies ← checkTypesByOid types (← cell "read pg_constraint" row 27)
         let localExpression ← if kind == .check then
           let some source := expression
             | throw (.catalog s!"check constraint {relation}.{name} has no definition")
-          let some catalogRelation := relationByKey? relations relation
-            | throw (.catalog s!"check constraint {relation}.{name} has no relation")
           validateLocalConstraintDependencies relation.display name source
             functionDependency operatorDependency
-          match ConstraintParser.parseTableCheck catalogRelation.ir enums domains source with
+          match ConstraintParser.parseTableCheck catalogRelation.ir enums domains source options with
           | .ok parsed => do
               validateConstraintValidationMetadata relation.display name validated
                 parsed.validated
@@ -1429,18 +1473,17 @@ private def loadConstraints (conn : Pg.Connection)
           | .error diagnostic =>
               throw (.unsupportedConstraint relation.display name source diagnostic)
         else pure none
-        pure { oid, ir := {
-          relation, name, kind, referencedRelation, expression, localExpression
+        pure (some { oid, ir := {
+          relation, name, kind, referencedRelation, expression, localExpression, typeDependencies
           enforced, validated, deferrable, initiallyDeferred, parent, isLocal
           inheritanceCount, noInherit, period, supportingIndex
           uniqueNullPolicy := if nullsNotDistinct then .notDistinct else .distinct
           foreignKeyMatch, foreignKeyOnUpdate, foreignKeyOnDelete
-        } }
+        } })
       match parsed with
       | .error error => return .error error
-      | .ok value =>
-        if (relationByKey? relations value.ir.relation).isSome then
-          constraints := constraints.push value
+      | .ok none => pure ()
+      | .ok (some value) => constraints := constraints.push value
     match ← queryOne conn "read constraint columns" adapter.constraintColumnSql with
     | .error error => pure (.error error)
     | .ok columnRows =>
@@ -1623,9 +1666,8 @@ private def loadConstraints (conn : Pg.Connection)
         | .ok ir => constraints := constraints.set! index { value with ir }
       let mut attributeNotNull : Array AttributeNotNull := #[]
       for relation in relations do
-        for index in [:relation.ir.columns.size] do
-          if relation.attributeNotNull[index]! then
-            let column := relation.ir.columns[index]!
+        for column in relation.ir.columns do
+          if !column.nullable then
             attributeNotNull := attributeNotNull.push {
               relation := relation.ir.key
               column := column.name
@@ -1916,14 +1958,14 @@ private def explainSql (statement : Pg.Statement) : String :=
 
 private def knownPlanNodeTypes : Array String := #[
   "Append", "BitmapAnd", "Bitmap Heap Scan", "Bitmap Index Scan",
-  "BitmapOr", "CTE Scan", "Custom Scan", "Delete", "Foreign Scan",
+  "BitmapOr", "CTE Scan", "Custom Scan", "Foreign Scan",
   "Function Scan", "Gather", "Gather Merge", "Group", "Hash", "Hash Join",
-  "Incremental Sort", "Index Only Scan", "Index Scan", "Insert", "Limit",
-  "LockRows", "Materialize", "Memoize", "Merge", "Merge Append", "Merge Join",
-  "ModifyTable", "Named Tuplestore Scan", "Nested Loop", "ProjectSet",
+  "Incremental Sort", "Index Only Scan", "Index Scan", "Limit",
+  "LockRows", "Materialize", "Memoize", "Merge Append", "Merge Join",
+  "Named Tuplestore Scan", "Nested Loop", "ProjectSet",
   "Recursive Union", "Result", "Sample Scan", "Seq Scan", "SetOp", "Sort",
   "Subquery Scan", "Table Function Scan", "Tid Range Scan", "Tid Scan",
-  "Unique", "Update", "Values Scan", "WindowAgg", "WorkTable Scan"
+  "Unique", "Values Scan", "WindowAgg", "WorkTable Scan"
 ]
 
 private def combineAnalysis (left right : OuterJoinAnalysis) : OuterJoinAnalysis :=
@@ -1935,9 +1977,10 @@ private def combineAnalysis (left right : OuterJoinAnalysis) : OuterJoinAnalysis
 private def classifyJoinType : Option Lean.Json → OuterJoinAnalysis
   | none => .noOuterJoin
   | some (.str kind) =>
-    if kind.startsWith "Left" || kind.startsWith "Right" || kind.startsWith "Full" then
+    if kind == "Anti" || kind.startsWith "Left" || kind.startsWith "Right" ||
+        kind.startsWith "Full" then
       .outerJoin
-    else if kind == "Inner" || kind == "Semi" || kind == "Anti" then
+    else if kind == "Inner" || kind == "Semi" then
       .noOuterJoin
     else
       .uncertain
@@ -1948,15 +1991,66 @@ private def relationScanNodeTypes : Array String := #[
   "Sample Scan", "Seq Scan", "Tid Range Scan", "Tid Scan"
 ]
 
-private def planRelation? (fields : Std.TreeMap.Raw String Lean.Json) (kind : String) :
-    Option Pgx.RelationKey := do
-  guard (relationScanNodeTypes.contains kind)
+private inductive PlanScan where
+  | base (key : Pgx.RelationKey)
+  | unidentified
+  | indirect
+  deriving BEq
+
+-- An indirect scan can repeat a producer without another base scan. Its
+-- RowDescription retains base origins but does not identify the consumer.
+private def planScans (fields : Std.TreeMap.Raw String Lean.Json) (kind : String) :
+    Array PlanScan :=
+  if kind == "CTE Scan" || kind == "Subquery Scan" || kind == "WorkTable Scan" then
+    #[.indirect]
+  else if relationScanNodeTypes.contains kind then
+    match fields.get? "Schema", fields.get? "Relation Name" with
+    | some (.str schema), some (.str name) => #[.base { schema, name }]
+    | _, _ => #[.unidentified]
+  else #[]
+
+-- Only a top-level ModifyTable can relate its Output positionally to the
+-- prepared RowDescription. A nested DML producer and MERGE remain uncertain.
+private def returningPlan? (plan : Lean.Json) : Option ReturningPlan := do
+  let .obj fields := plan | none
+  guard (fields.get? "Node Type" == some (.str "ModifyTable"))
+  let .str operation ← fields.get? "Operation" | none
+  guard (["Insert", "Update", "Delete"].contains operation)
   let .str schema ← fields.get? "Schema" | none
   let .str name ← fields.get? "Relation Name" | none
-  some { schema, name }
+  let .str targetAlias ← fields.get? "Alias" | none
+  let .arr output ← fields.get? "Output" | none
+  let output ← output.mapM fun item => item.getStr?.toOption
+  pure { operation, target := { schema, name }, targetAlias, output }
 
-private partial def analyzePlanNode : Lean.Json →
-    OuterJoinAnalysis × Array Pgx.RelationKey
+-- Compare whole deparsed identifiers. In particular, a dot inside a quoted
+-- name must never be mistaken for a qualifier separator.
+private def identifierSpellings (name : String) : List String :=
+  if name.toList.all (fun c => c.isAlphanum || c == '_') then [name, sqlIdentifier name]
+  else [sqlIdentifier name]
+
+/-- PostgreSQL prints a direct target Var either bare or qualified by the
+target alias. Version Vars always carry the OLD/NEW alias, even on UPDATE.
+RowDescription alone gives all three the same table and attribute numbers. -/
+def ReturningPlan.presentColumns (plan : ReturningPlan) (sql : String)
+    (standardStrings : Bool) (columns : Array Pgx.QueryColumnIR) : Array Bool := Id.run do
+  if plan.output.size != columns.size then return Array.replicate columns.size false
+  let aliases := returningAliases? sql standardStrings plan.targetAlias
+  return columns.mapIdx fun i column => Id.run do
+    let some origin := column.origin | return false
+    unless origin.relation == plan.target do return false
+    let output := plan.output[i]!
+    let names := identifierSpellings origin.name
+    if names.contains output then return true
+    let some (oldName, newName) := aliases | return false
+    let qualified (name : String) := (identifierSpellings name).any fun qualifier =>
+      names.any fun field => output == qualifier ++ "." ++ field
+    if oldName.any qualified then return plan.operation != "Insert"
+    if newName.any qualified then return plan.operation != "Delete"
+    return qualified plan.targetAlias
+
+private partial def analyzePlanNode (returning : Bool) : Lean.Json →
+    OuterJoinAnalysis × Array PlanScan
   | .obj fields =>
     let join := classifyJoinType (fields.get? "Join Type")
     if join == .outerJoin then
@@ -1966,6 +2060,7 @@ private partial def analyzePlanNode : Lean.Json →
         | some (.str kind) => some kind
         | _ => none
       let shape := match kind with
+        | some "ModifyTable" => if returning then .noOuterJoin else .uncertain
         -- ROLLUP, CUBE and GROUPING SETS synthesize NULLs even for
         -- direct references to NOT NULL columns in a single base scan.
         | some "Aggregate" =>
@@ -1974,30 +2069,40 @@ private partial def analyzePlanNode : Lean.Json →
         | some kind =>
           if knownPlanNodeTypes.contains kind then .noOuterJoin else .uncertain
         | _ => .uncertain
-      let ownRelations := match kind with
-        | some kind => (planRelation? fields kind).map (fun key => #[key]) |>.getD #[]
+      let ownScans := match kind with
+        | some kind => planScans fields kind
         | none => #[]
-      let children : OuterJoinAnalysis × Array Pgx.RelationKey :=
+      let children : OuterJoinAnalysis × Array PlanScan :=
         match fields.get? "Plans" with
         | none => (.noOuterJoin, #[])
         | some (.arr plans) => plans.foldl
             (fun result plan =>
-              let child := analyzePlanNode plan
+              let child := analyzePlanNode false plan
               (combineAnalysis result.1 child.1, result.2 ++ child.2))
             (.noOuterJoin, #[])
         | some _ => (.uncertain, #[])
       (combineAnalysis join (combineAnalysis shape children.1),
-        ownRelations ++ children.2)
+        ownScans ++ children.2)
   | _ => (.uncertain, #[])
 
 private def preservedRelations (analysis : OuterJoinAnalysis)
-    (scans : Array Pgx.RelationKey) : Array Pgx.RelationKey :=
-  if analysis != .noOuterJoin then #[]
-  else scans.filter fun key => (scans.filter (fun found => found == key)).size == 1
+    (scans : Array PlanScan) (inheritance : Inheritance) : Array Pgx.RelationKey :=
+  -- Multiple indirect consumers may read different rows of the same
+  -- producer, even if its base relation appears just once in the plan.
+  if analysis != .noOuterJoin || scans.contains .unidentified ||
+      (scans.filter (· == .indirect)).size > 1 then #[]
+  else scans.filterMap fun
+    | .base key =>
+      -- RowDescription still names the parent when pruning leaves only
+      -- a descendant scan for another alias of that parent.
+      if (scans.filter (· == .base key)).size == 1 &&
+          !inheritance.any (fun (parent, child) => parent == key && scans.contains (.base child))
+      then some key else none
+    | _ => none
 
 /-- Pure conservative classifier for the nullability and same-row facts used
 by local refinement propagation. -/
-def analyzeQueryPlanJson (json : String) : QueryPlanAnalysis :=
+def analyzeQueryPlanJson (json : String) (inheritance : Inheritance := #[]) : QueryPlanAnalysis :=
   match Lean.Json.parse json with
   | .error _ => { outerJoins := .uncertain }
   | .ok (.arr plans) =>
@@ -2005,8 +2110,11 @@ def analyzeQueryPlanJson (json : String) : QueryPlanAnalysis :=
     else match plans[0]! with
       | .obj root => match root.get? "Plan" with
         | some plan =>
-          let (outerJoins, scans) := analyzePlanNode plan
-          { outerJoins, rowPreservedRelations := preservedRelations outerJoins scans }
+          let returning := returningPlan? plan
+          let (outerJoins, scans) := analyzePlanNode returning.isSome plan
+          -- OLD and NEW can be present but are never a single same-row witness.
+          if returning.isSome then { outerJoins, returning }
+          else { outerJoins, rowPreservedRelations := preservedRelations outerJoins scans inheritance }
         | none => { outerJoins := .uncertain }
       | _ => { outerJoins := .uncertain }
   | .ok _ => { outerJoins := .uncertain }
@@ -2017,7 +2125,7 @@ uncertain and therefore cannot justify a non-optional generated field. -/
 def analyzeOuterJoinPlanJson (json : String) : OuterJoinAnalysis :=
   (analyzeQueryPlanJson json).outerJoins
 
-private def inspectExplainRows (rows : Pg.Rows) : QueryPlanAnalysis :=
+private def inspectExplainRows (rows : Pg.Rows) (inheritance : Inheritance) : QueryPlanAnalysis :=
   if rows.rows.size != 1 || rows.columns.size != 1 then
     { outerJoins := .uncertain }
   else match rows.rows[0]? with
@@ -2026,14 +2134,19 @@ private def inspectExplainRows (rows : Pg.Rows) : QueryPlanAnalysis :=
       | none | some none => { outerJoins := .uncertain }
       | some (some bytes) => match String.fromUTF8? bytes with
         | none => { outerJoins := .uncertain }
-        | some json => analyzeQueryPlanJson json
+        | some json => analyzeQueryPlanJson json inheritance
 
 /-- Inspect a prepared statement under a forced generic plan.  A server-side
 EXPLAIN failure or an unrecognized JSON shape is deliberately reported as
 `uncertain`; failure to restore a setting changed by this function is a hard
 probe error. -/
-def analyzeQueryPlan (conn : Pg.Connection) (statement : Pg.Statement) :
+def analyzeQueryPlan (conn : Pg.Connection) (statement : Pg.Statement)
+    (inheritance : Option Inheritance := none) :
     Async (Except Error QueryPlanAnalysis) := do
+  let inheritance ← if let some pairs := inheritance then pure pairs else
+    match ← loadInheritance conn with
+    | .error error => return .error error
+    | .ok value => pure value
   let previous ← match ← currentSetting conn "plan_cache_mode" with
     | .ok value => pure value
     | .error _ => return .ok { outerJoins := .uncertain }
@@ -2042,7 +2155,7 @@ def analyzeQueryPlan (conn : Pg.Connection) (statement : Pg.Statement) :
   | .ok () => pure ()
   let analysis ← match ← queryOne conn
       s!"inspect query plan for {statement.name}" (explainSql statement) with
-    | .ok rows => pure (inspectExplainRows rows)
+    | .ok rows => pure (inspectExplainRows rows inheritance)
     | .error _ => pure { outerJoins := .uncertain }
   match ← setConfig conn "plan_cache_mode" previous with
   | .error error => pure (.error error)
@@ -2114,6 +2227,7 @@ private def analyzePrepared (conn : Pg.Connection) (config : Config)
     let originInfo := relationOrigin? snapshot.relations column.tableOid column.attnum
     let origin := originInfo.map (·.1)
     let sourceColumn := originInfo.map (·.2)
+    let nullWidened := Projection.hasNonInheritedNotNull snapshot.constraints origin
     let logicalType ← match sourceColumn with
       | none => pure none
       | some source =>
@@ -2124,25 +2238,27 @@ private def analyzePrepared (conn : Pg.Connection) (config : Config)
       name := column.name
       ty
       logicalType
-      nullable := sourceColumn.map (·.nullable) |>.getD true
+      nullable := nullWidened || (sourceColumn.map (·.nullable)).getD true
+      nullWidened
       origin
       collation := sourceColumn.bind (·.collation)
     }
   let (columns, rowPreservedRelations) ← if directColumns.isEmpty then
       pure (directColumns, #[])
     else
-      match ← analyzeQueryPlan conn statement with
+      match ← analyzeQueryPlan conn statement (some snapshot.inheritance) with
       | .error error => return .error error
       | .ok analysis =>
         let preserved := analysis.rowPreservedRelations.filter fun key =>
-          directColumns.any fun column =>
-            column.origin.map (fun origin => origin.relation == key) |>.getD false
-        match analysis.outerJoins with
-        | .noOuterJoin => pure (directColumns, preserved)
-        | .outerJoin | .uncertain =>
-          pure (directColumns.map (fun column => {
-            column with nullable := true, nullWidened := true
-          }), #[])
+          let projected := directColumns.filter fun column => column.origin.any (·.relation == key)
+          !projected.isEmpty && !projected.any (·.nullWidened)
+        let widen (column : Pgx.QueryColumnIR) := { column with nullable := true, nullWidened := true }
+        match analysis.outerJoins, analysis.returning with
+        | .noOuterJoin, none => pure (directColumns, preserved)
+        | .noOuterJoin, some plan =>
+          let present := plan.presentColumns query.sql config.session.standardConformingStrings directColumns
+          pure (directColumns.mapIdx (fun i col => if present[i]! then col else widen col), #[])
+        | _, _ => pure (directColumns.map widen, #[])
   pure (.ok {
     name := query.name
     sql := query.sql
@@ -2192,7 +2308,12 @@ private def loadSnapshot (conn : Pg.Connection) (config : Config) :
   let enums ← match ← loadEnums conn config.schemas types with
     | .error error => return .error error
     | .ok value => pure value
-  let domains ← match ← loadDomains conn config.schemas types enums with
+  -- pg_get_constraintdef omits qualification for visible types, including
+  -- those outside the probed schemas. Resolve before filtering by schema.
+  let options : ConstraintParser.Options := {
+    visibleTypes := some ((types.filter (·.visible)).map (·.key))
+  }
+  let domains ← match ← loadDomains conn config.schemas types enums options with
     | .error error => return .error error
     | .ok value => pure value
   let composites ← match ← loadComposites conn config.schemas types with
@@ -2208,6 +2329,9 @@ private def loadSnapshot (conn : Pg.Connection) (config : Config) :
   let relations ← match ← loadRelations conn config.schemas types with
     | .error error => return .error error
     | .ok value => pure value
+  let inheritance ← match ← loadInheritance conn with
+    | .error error => return .error error
+    | .ok value => pure value
   let views ← match ← loadViews conn config.schemas relations with
     | .error error => return .error error
     | .ok value => pure value
@@ -2215,7 +2339,7 @@ private def loadSnapshot (conn : Pg.Connection) (config : Config) :
     | .error error => return .error error
     | .ok value => pure value
   let constraints ← match
-      ← loadConstraints conn adapter relations types catalogIndexes enums domains with
+      ← loadConstraints conn adapter relations types catalogIndexes enums domains options with
     | .error error => return .error error
     | .ok value => pure value
   let indexes := catalogIndexes.map (·.ir)
@@ -2224,7 +2348,7 @@ private def loadSnapshot (conn : Pg.Connection) (config : Config) :
     | .ok value => pure value
   pure (.ok {
     serverMajor, schemas, types, enums, arrays, domains, composites, ranges,
-    multiranges, relations, views
+    multiranges, relations, inheritance, views
     routines := catalogRoutines.filter (fun value =>
       config.schemas.contains value.ir.key.schema && !value.extensionOwned)
       |>.map (fun value => value.ir)

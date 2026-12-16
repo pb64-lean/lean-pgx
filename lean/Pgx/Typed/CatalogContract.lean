@@ -82,6 +82,8 @@ def sortedStrings (values : Array String) : Array String :=
 
 def canonicalConstraint (value : Pgx.ConstraintIR) : Pgx.ConstraintIR :=
   { value with
+    -- The expression is derived at generation. Compare its catalog source
+    -- and resolved type dependencies, both observed independently at attach.
     localExpression := none
     foreignKeyDeleteSetColumns := sortedStrings value.foreignKeyDeleteSetColumns }
 

@@ -52,9 +52,9 @@ execution on the capability's physical connection. `Session.success_trace`
 establishes the ordered setting queries, accepted PostgreSQL major, UTF-8,
 timezone, string-literal mode, and effective search path. Generation and
 attachment both reject an active temporary namespace and verify `DateStyle`
-(`ISO, MDY`), `IntervalStyle` (`postgres`), `bytea_output` (`hex`), and
-`extra_float_digits` (`1`). `CatalogContract.Agrees` specifies every
-normalized semantic descriptor and its exact type OID/array OID,
+(`ISO, MDY`), `IntervalStyle` (`postgres`), `bytea_output` (`hex`),
+`extra_float_digits` (`1`), and `array_nulls` (`on`). `CatalogContract.Agrees`
+specifies every normalized semantic descriptor and its exact type OID/array OID,
 relation OID, and column attribute-number mapping. The final executable
 comparison constructs this proof after the detailed diagnostic checks.
 
@@ -154,7 +154,7 @@ must update the reviewed policy explicitly.
 `//lean/Pgx/Constraint:source_assurance` separately pins the independent source
 recognizer, actual parser admission, checked lowering, scalar evaluation, and
 native integer comparison proofs. `//examples/app_db:source_assurance` audits
-the actual generated modules and pins 35 source, observed-value, aggregate,
+the actual generated modules and pins 38 source, observed-value, aggregate,
 and query-composition statements. Their dependency closures use only
 `propext`, `Classical.choice`, and `Quot.sound`. The audited partial parser and
 printer routines propose syntax or output; the source recognizer and

@@ -81,6 +81,17 @@ private def textContainerTests : IO Unit := do
     | .ok value => pure value
     | .error message => throw (IO.userError message)
   assert! okEq (decodeRangeText parseString rangeText) stringRange
+  for (literal, lower, upper) in #[
+      (r#"["a""b",z)"#, "a\"b", "z"),
+      ("[a{b,z)", "a{b", "z"),
+      (r#"[a}b,"z""")"#, "a}b", "z\""),
+      (r#"[a,"""")"#, "a", "\"")] do
+    let expected : PgRange String := .span (some { value := lower, inclusive := true })
+      (some { value := upper, inclusive := false })
+    assert! okEq (decodeRangeText parseString literal) expected
+    assert! okEq (decodeMultirangeText parseString ("{" ++ literal ++ "}")) #[expected]
+  assert! isError (decodeRangeText parseString r#"["a"",z)"#)
+  assert! isError (decodeRangeText parseString r#"["a"x,z)"#)
   assert! isError (decodeRangeText parseInt "[1]")
   assert! isError (decodeRangeText parseInt "[1,2,3)")
   assert! isError (decodeRangeText parseInt "[,)" )

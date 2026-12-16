@@ -607,6 +607,11 @@ precision.  An absent modifier means PostgreSQL's maximum precision of six. -/
   pure (temporalNanosecondPrecisionBound
     (← decodeTemporalPrecisionTypmod typmod) nanoseconds)
 
+/-- PostgreSQL distinguishes the end of the day from midnight. -/
+@[expose] def timeNanoseconds : Pg.PgTime → Int
+  | .time value => value.toNanoseconds.toInt
+  | .endOfDay => 86400000000000
+
 /-- `time` specialization; `nanoseconds` is the value's nanosecond field. -/
 @[expose] def evaluateTimeTypmod := evaluateTemporalPrecisionTypmod
 

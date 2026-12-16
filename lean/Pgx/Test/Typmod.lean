@@ -154,6 +154,8 @@ private def temporalTypmods : IO Unit := do
   assert! failed (decodeRawTemporalPrecisionTypmod (-2))
   assert! failed (decodeRawTemporalPrecisionTypmod 7)
 
+  assert! timeNanoseconds .endOfDay == 86400000000000
+  assert! okEq (evaluateTimeTypmod (some 0) (some (timeNanoseconds .endOfDay))) .true
   assert! okEq (evaluateTimeTypmod (some 3) (some 1234000000)) .true
   assert! okEq (evaluateTimeTypmod (some 3) (some 1234567000)) .false
   assert! okEq (evaluateTimestampTypmod (some 3) (some (-1234000000))) .true

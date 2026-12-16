@@ -14,6 +14,34 @@ example : SourceSyntax.recognizes "CHECK (char_length(VALUE) > 0)"
     (.binary .gt (.call ["char_length"] [.identifier ["value"]]) (.number "0"))
     true = true := by decide +kernel
 
+example : SourceSyntax.recognizes "CHECK (x::\"integer\" IS NOT NULL)"
+    (.isNull true (.cast (.identifier ["x"]) { parts := ["integer"] })) true = false :=
+  by decide +kernel
+
+example : SourceSyntax.recognizes "CHECK (x::\"integer\" IS NOT NULL)"
+    (.isNull true (.cast (.identifier ["x"]) { parts := [⟨"integer", true⟩] })) true = true :=
+  by decide +kernel
+
+private meta def castContext : SourceMeaning.Context := {
+  columns := [("x", { key := { schema := "pg_catalog", name := "int4", kind := .base } }, true, none)]
+  domains := [{
+    key := { schema := "app", name := "integer", kind := .domain }
+    base := { key := { schema := "pg_catalog", name := "int4", kind := .base } }
+    hasChecks := true, notNull := false, collationDeterministic := true, collation := none
+  }]
+}
+
+example : SourceMeaning.targetType castContext { parts := [⟨"integer", true⟩] } =
+    some ({ scalar := .integer 32, freeCastTarget := false }, true) := by decide +kernel
+
+example : SourceMeaning.targetType
+    { castContext with visibleTypes := some #[{ schema := "public", name := "integer", kind := .domain }] }
+    { parts := [⟨"integer", true⟩] } = none := by decide +kernel
+
+example : SourceMeaning.truthMeaning castContext 30
+    (.isNull true (.cast (.identifier ["x"]) { parts := [⟨"integer", true⟩] })) = none :=
+  by decide +kernel
+
 example : SourceMeaning.truthMeaning
     { domain := some { key := { schema := "pg_catalog", name := "text", kind := .base } } }
     30 (.binary .gt (.call ["char_length"] [.identifier ["value"]]) (.number "0")) =

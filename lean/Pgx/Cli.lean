@@ -1,3 +1,4 @@
+import Pgx.Codegen.Sql
 import Pg.Connection
 
 /-! Connection handling shared by the generator and live example executables. -/
@@ -42,5 +43,29 @@ def withConnection (config : Pg.ConnectConfig)
     body conn
   finally
     conn.close
+
+/-- Check the entire file before sending any of its commands over the
+simple query protocol, which has no client COPY stream here. -/
+def replayMigration (conn : Pg.Connection) (path sql : String) :
+    Async (Except String Unit) := do
+  -- Earlier migration files may have changed string-literal handling.
+  let standard := (← conn.parameter? "standard_conforming_strings") != some "off"
+  if let .error error := Pgx.Codegen.validateSql sql (migration := true) (standardStrings := standard) then
+    return .error s!"migration {path}: {error}"
+  match ← conn.exec sql with
+  | .ok _ => pure (.ok ())
+  | .error error => pure (.error s!"migration {path}: {error}")
+
+def replayMigrations (conn : Pg.Connection) (paths : Array String) :
+    Async (Except String Unit) := do
+  for path in paths do
+    let sql ← try
+      IO.FS.readFile path
+    catch error =>
+      return .error s!"read migration {path}: {error}"
+    match ← replayMigration conn path sql with
+    | .ok () => pure ()
+    | .error error => return .error error
+  pure (.ok ())
 
 end Pgx.Cli

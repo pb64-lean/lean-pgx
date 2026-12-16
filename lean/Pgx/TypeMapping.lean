@@ -44,7 +44,7 @@ def builtinTypeMappings : Array BuiltinTypeMapping := #[
   builtin "jsonb" "String",
   builtin "uuid" "String",
   builtin "date" "Std.Time.PlainDate",
-  builtin "time" "Std.Time.PlainTime",
+  builtin "time" "Pg.PgTime",
   builtin "timestamp" "Std.Time.PlainDateTime",
   builtin "timestamptz" "Std.Time.Timestamp",
   builtin "numeric" "Pg.PgNumeric",

@@ -1,5 +1,9 @@
 {
   "supportedServerMajors": [17, 18],
+  "prop.sql": {"leanName": "Prop", "cardinality": "exactlyOne", "parameters": []},
+  "sort.sql": {"leanName": "Sort", "cardinality": "exactlyOne", "parameters": []},
+  "state_ref_t.sql": {"leanName": "StateRefT", "cardinality": "exactlyOne", "parameters": []},
+  "type.sql": {"leanName": "Type", "cardinality": "exactlyOne", "parameters": []},
   "get_widget.sql": {
     "leanName": "GetWidget",
     "cardinality": "zeroOrOne",

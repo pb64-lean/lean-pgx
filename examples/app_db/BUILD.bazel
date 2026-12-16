@@ -25,7 +25,9 @@ pg_query_set(
     srcs = [
         "queries/create_user.sql",
         "queries/call_type_sample_tvf.sql",
+        "queries/echo_containers.sql",
         "queries/echo_floats.sql",
+        "queries/echo_endpoints.sql",
         "queries/find_user_by_email.sql",
         "queries/get_user_by_id.sql",
         "queries/list_users.sql",
@@ -36,6 +38,10 @@ pg_query_set(
         "queries/prepare_retry.sql",
         "queries/put_type_sample.sql",
         "queries/rollup_users.sql",
+        "queries/anti_join.sql",
+        "queries/mix_cte_rows.sql",
+        "queries/nullable_domain.sql",
+        "queries/nullable_domain_array.sql",
     ],
     manifest = "queries/queries.json",
 )
@@ -49,6 +55,7 @@ lean_pg_library(
         "migrations/0003_indexes.sql",
         "migrations/0004_broader_types.sql",
         "migrations/0005_constraint_contracts.sql",
+        "migrations/0006_projection_cases.sql",
     ],
     queries = ":queries",
     schemas = ["app"],
@@ -93,9 +100,11 @@ lean_library(
 lean_binary(
     name = "runtime_test_bin",
     srcs = ["RuntimeTest.lean"],
+    testonly = True,
     deps = [
         ":app_db",
         "//lean/Pgx:cli",
+        "//lean/Pgx/Test:live_probe",
         "@pg_lean//:pg_lean",
     ],
 )
@@ -112,5 +121,43 @@ pg_live_test(
     database = ":app_db",
     major = 17,
     runner = ":runtime_test_bin",
+    url_stdin = True,
+)
+
+# NO INHERIT on NOT NULL and RETURNING OLD require PostgreSQL 18.
+pg_query_set(
+    name = "inheritance_queries",
+    srcs = [
+        "pg18/select_inherited.sql",
+        "pg18/delete_inherited.sql",
+        "pg18/mix_inherited.sql",
+        "pg18/insert_as_old.sql",
+        "pg18/delete_as_new.sql",
+        "pg18/insert_returning_prev.sql",
+    ],
+    manifest = "pg18/queries.json",
+)
+
+lean_pg_library(
+    name = "inheritance_db",
+    module_prefix = "InheritanceDb",
+    migrations = ["pg18/inheritance.sql"],
+    queries = ":inheritance_queries",
+    schemas = ["app"],
+    server_majors = [18],
+    testonly = True,
+)
+
+lean_binary(
+    name = "inheritance_test_bin",
+    srcs = ["pg18/InheritanceTest.lean"],
+    testonly = True,
+    deps = [":inheritance_db", "//lean/Pgx:cli"],
+)
+
+pg_live_test(
+    name = "pg18_inheritance_test",
+    database = ":inheritance_db",
+    runner = ":inheritance_test_bin",
     url_stdin = True,
 )

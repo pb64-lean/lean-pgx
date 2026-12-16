@@ -50,6 +50,15 @@
       }
     ]
   },
+  "echo_containers.sql": {
+    "leanName": "EchoContainers",
+    "cardinality": "exactlyOne",
+    "parameters": [
+      {"position": 1, "name": "blobs", "nullable": false},
+      {"position": 2, "name": "labels", "nullable": false},
+      {"position": 3, "name": "items", "nullable": false}
+    ]
+  },
   "echo_floats.sql": {
     "leanName": "EchoFloats",
     "cardinality": "exactlyOne",
@@ -58,6 +67,14 @@
       {"position": 2, "name": "wide", "nullable": false},
       {"position": 3, "name": "samples", "nullable": false},
       {"position": 4, "name": "singleSamples", "nullable": false}
+    ]
+  },
+  "echo_endpoints.sql": {
+    "leanName": "EchoEndpoints",
+    "cardinality": "exactlyOne",
+    "parameters": [
+      {"position": 1, "name": "endTime", "nullable": false},
+      {"position": 2, "name": "objectId", "nullable": false}
     ]
   },
   "get_user_by_id.sql": {
@@ -132,6 +149,26 @@
   "rollup_users.sql": {
     "leanName": "RollupUsers",
     "cardinality": "many",
+    "parameters": []
+  },
+  "anti_join.sql": {
+    "leanName": "AntiJoin",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "mix_cte_rows.sql": {
+    "leanName": "MixCteRows",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "nullable_domain.sql": {
+    "leanName": "NullableDomain",
+    "cardinality": "exactlyOne",
+    "parameters": []
+  },
+  "nullable_domain_array.sql": {
+    "leanName": "NullableDomainArray",
+    "cardinality": "exactlyOne",
     "parameters": []
   },
   "put_type_sample.sql": {

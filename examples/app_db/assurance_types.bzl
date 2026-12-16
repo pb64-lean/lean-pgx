@@ -26,6 +26,7 @@ def _all_types():
     for namespace, data, indices in [
         ("AppDb.Types.AppEmailAddress", "Data", [0, 1]),
         ("AppDb.Types.AppBoundedSmallint", "Data", [0]),
+        ("AppDb.Types.AppPositiveNullable", "Data", [0]),
         ("AppDb.Schema.App.ConstraintProofCases", "Data", [0, 1, 2, 3]),
         ("AppDb.Queries.ListConstraintCases", "RowData", [0, 1, 2, 3]),
     ]:

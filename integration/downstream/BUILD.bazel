@@ -6,12 +6,20 @@ load(
     "pg_compat_test",
     "pg_query_set",
 )
+load("@rules_lean//lean:defs.bzl", "lean_test")
 
 package(default_visibility = ["//visibility:private"])
 
 pg_query_set(
     name = "queries",
-    srcs = ["queries/get_widget.sql"],
+    srcs = [
+        "queries/get_widget.sql",
+        # Lean keywords are valid in qualified query module names.
+        "queries/prop.sql",
+        "queries/sort.sql",
+        "queries/state_ref_t.sql",
+        "queries/type.sql",
+    ],
     manifest = "queries/queries.json",
 )
 
@@ -27,4 +35,23 @@ lean_pg_library(
 pg_compat_test(
     name = "postgres_compatibility_test",
     database = ":widget_db",
+)
+
+_KEYWORDS = ["Prop", "Sort", "StateRefT", "Type"]
+
+[
+    lean_pg_library(
+        name = "keyword_" + keyword,
+        module_prefix = "Acme." + keyword,
+        migrations = ["migrations/0001_widgets.sql"],
+        queries = ":queries",
+        schemas = ["app"],
+    )
+    for keyword in _KEYWORDS
+]
+
+lean_test(
+    name = "qualified_modules_test",
+    srcs = ["QualifiedModules.lean"],
+    deps = [":keyword_" + keyword for keyword in _KEYWORDS],
 )

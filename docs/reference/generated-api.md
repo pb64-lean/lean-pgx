@@ -128,6 +128,14 @@ PostgreSQL table `NOT NULL` constraints do not constrain a standalone composite
 value. Local field/domain/type-modifier checks may wrap the composite in a
 proof-bearing `Value` using the same validation pattern.
 
+Where a domain rejects NULL on conversion, generated array and composite
+parameters require the proof-bearing `Value`. Results use a separate `Decoded`
+type that retains NULL elements and fields, including those produced by an
+empty scalar subquery. The decoder still checks present values and type
+modifiers. This distinction propagates through enclosing types. For example,
+`AppDb.Types.AppNnArray.Decoded` is an `Array (Option AppDb.Types.AppNn)`.
+Call `AppDb.Types.AppNnArray.validate` to use it as a parameter.
+
 ## Schema rows
 
 Each relation appears under its schema and relation namespace, for example:
@@ -174,7 +182,12 @@ def run
 Application code should rely on the generated `Row` name and use `row.val` to
 access its `RowData`. Nullable parameters and columns become `Option`. Query
 result nullability is conservative, especially around expressions and outer
-joins.
+joins. Direct `RETURNING` columns keep their declared nullability when the
+plan and column origin establish that the target row is present. PostgreSQL
+18 can return an absent `OLD` row on insert or an absent `NEW` row on delete.
+Those projections, ambiguous references and `MERGE` results use `Option`.
+Columns marked `NOT NULL NO INHERIT` also use `Option` in query results
+because an inherited row can contain NULL even when the row is present.
 
 `run` returns according to the manifest cardinality:
 

@@ -76,6 +76,22 @@ semantics remain explicit inputs and are never obtained from a live response. -/
 
 abbrev LogicalState := AppDb.Logic.State
 
+/-- Two occurrences outside WHERE (active) satisfy every generated obligation
+for every comparator interpretation. An unconditional exclusion would fail. -/
+private def inactiveDuplicates : LogicalState where
+  rows
+    | .appPartialCases => #[{ k := 1, active := false }, { k := 1, active := false }]
+    | _ => #[]
+
+example (semantics : AppDb.Logic.Semantics) (phase : Pgx.Logic.ConstraintLifecycle.Phase) :
+    AppDb.Logic.IntegrityContext semantics phase inactiveDuplicates := by
+  constructor <;> intro _
+  all_goals
+    try constructor
+  all_goals
+    intro occurrence
+    exact Fin.elim0 occurrence.index
+
 abbrev UserAt (state : LogicalState) :=
   AppDb.Logic.App.Users.At state
 
@@ -364,7 +380,7 @@ def typeSampleAmount
   row.val.amount
 
 def typeSampleObservedAt
-    (row : AppDb.Queries.PutTypeSample.Row) : Std.Time.PlainTime :=
+    (row : AppDb.Queries.PutTypeSample.Row) : Pg.PgTime :=
   row.val.observedAt
 
 def typeSampleNickname
@@ -399,4 +415,40 @@ def generatedRoutines : Array Pgx.RoutineIR :=
 
 end AppDb.Consumer
 
-def main : IO UInt32 := pure 0
+def main : IO UInt32 := do
+  -- Exercise the generated $1::app.blob[] encoder without a live server.
+  let types := AppDb.database.types.mapIdx fun i expected =>
+    ({ expected, oid := (i + 1).toUInt32 } : Pgx.Typed.ResolvedType)
+  let relations := AppDb.database.relations.mapIdx fun i expected =>
+    ({ expected, oid := (i + 1).toUInt32, columns := expected.columns.map fun column =>
+      { expected := column, attnum := column.ordinal.toUInt16 } } : Pgx.Typed.ResolvedRelation)
+  let .ok catalog := Pgx.Typed.ResolvedCatalog.create AppDb.database types relations
+    | throw (IO.userError "could not build the generated codec test catalog")
+  let .ok element := catalog.resolveType AppDb.Types.AppNn.descriptor.key
+    | throw (IO.userError "missing domain element type")
+  -- One dimension, NULL flag, element OID, length, lower bound and a NULL cell.
+  let binary := #[1, 1, element.oid, 1, 1, 0xffffffff].foldl
+    Pg.Protocol.putUInt32 ByteArray.empty
+  let .ok #[none] := Pgx.Typed.decodeResolved AppDb.Types.AppNnArray.codec catalog
+      { key := AppDb.Types.AppNnArray.descriptor.key } 1 (some binary)
+    | throw (IO.userError "binary domain array lost its NULL cell")
+  let decodeCard := AppDb.Types.AppContactCard.codec.decodeText catalog.resolveType
+    { key := AppDb.Types.AppContactCard.descriptor.key }
+  let .ok card := decodeCard "(valid,,)"
+    | throw (IO.userError "domain CHECK rejected a result NULL")
+  unless card.val.email.isNone do throw (IO.userError "expected a NULL email")
+  for invalid in #["(12345678901234567890123456789012345678901,,)", "(valid,,bad)"] do
+    unless decodeCard invalid matches .error (.constraintViolation _) do
+      throw (IO.userError "composite decoder skipped a present field constraint")
+  let .ok blob := AppDb.Types.AppBlob.validate { toBase := ByteArray.mk #[0, 92, 255] }
+    | throw (IO.userError "blob validation failed")
+  let params : AppDb.Queries.EchoContainers.Params := {
+    blobs := #[some blob, none], labels := #[none, some "NULL"], items := #[none]
+  }
+  let .ok encoded := AppDb.Queries.EchoContainers.spec.encode catalog params
+    | throw (IO.userError "container encoding failed")
+  unless encoded.formats == #[0, 0, 0] &&
+      encoded.values == #[some r#"{"\\x005cff",NULL}"#.toUTF8,
+        some r#"{NULL,"NULL"}"#.toUTF8, some "{NULL}".toUTF8] do
+    throw (IO.userError "incorrect container text parameters")
+  return 0

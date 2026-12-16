@@ -13,6 +13,14 @@ namespace Pgx.Codegen.Projection
 
 open Pgx.Constraint
 
+/-- SELECT and RETURNING can name a parent attribute while reading a child
+row. Even a present OLD/NEW row need not satisfy NO INHERIT. -/
+def hasNonInheritedNotNull (constraints : Array Pgx.ConstraintIR)
+    (origin : Option Pgx.ColumnKey) : Bool :=
+  origin.any fun key => constraints.any fun constraint =>
+    constraint.kind == .notNull && constraint.noInherit &&
+      constraint.relation == key.relation && constraint.columns.contains key.name
+
 private def exactlyOne? (values : Array α) : Option α :=
   if values.size == 1 then values[0]? else none
 

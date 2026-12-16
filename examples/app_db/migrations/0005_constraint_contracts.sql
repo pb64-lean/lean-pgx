@@ -15,3 +15,9 @@ CREATE TABLE app.constraint_proof_cases (
     POSITION('x' IN btrim(text_value)) >= 1 AND char_length(text_value) <= 10),
   CONSTRAINT nonzero_or_enabled CHECK (small_value <> 0 OR enabled = TRUE)
 );
+
+CREATE TABLE app.partial_cases (
+  k integer NOT NULL,
+  active boolean NOT NULL,
+  CONSTRAINT active_only EXCLUDE USING btree (k WITH =) WHERE (active)
+);

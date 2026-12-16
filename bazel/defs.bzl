@@ -128,6 +128,9 @@ def pg_query_set(name, srcs, manifest, visibility = None, **kwargs):
 def _module_path(module_prefix):
     if not module_prefix:
         fail("module_prefix must not be empty")
+    # Lean accepts PascalCase keywords anywhere in a dotted name.
+    if module_prefix in ["Prop", "Sort", "StateRefT", "Type"]:
+        fail("module_prefix %s is a Lean keyword. Use a qualified name or %sValue" % (module_prefix, module_prefix))
     return module_prefix.replace(".", "/")
 
 def _find_distribution_tool(files, basename, distribution):
@@ -209,23 +212,10 @@ pgx_print_log() {
 }
 
 PGX_TMP_ROOT="$(pgx_absolute "${TEST_TMPDIR:-${TMPDIR:-/tmp}}")"
-PGX_WORK="$("$MKTEMP" -d "$PGX_TMP_ROOT/lean-pgx.XXXXXX")"
-case "$PGX_WORK" in
-  "$PGX_TMP_ROOT"/lean-pgx.*) ;;
-  *) echo "refusing unexpected temporary path: $PGX_WORK" >&2; exit 1 ;;
-esac
-PGX_DATA="$PGX_WORK/data"
-# PostgreSQL limits Unix-socket paths to roughly 100 bytes. Bazel test
-# sandboxes can make TEST_TMPDIR substantially longer, so only the socket
-# directory uses the conventional short temporary root. mktemp prevents
-# collisions between concurrent tests.
-PGX_SOCKET="$("$MKTEMP" -d "/tmp/lean-pgx-socket.XXXXXX")"
-case "$PGX_SOCKET" in
-  /tmp/lean-pgx-socket.*|/private/tmp/lean-pgx-socket.*) ;;
-  *) echo "refusing unexpected socket path: $PGX_SOCKET" >&2; exit 1 ;;
-esac
-PGX_LOG="$PGX_WORK/postgres.log"
-PGX_SOCAT_LOG="$PGX_WORK/socat.log"
+PGX_WORK=""
+PGX_SOCKET=""
+PGX_LOG=""
+PGX_SOCAT_LOG=""
 PGX_POSTGRES_PID=""
 PGX_SOCAT_PID=""
 
@@ -267,6 +257,24 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+PGX_WORK="$("$MKTEMP" -d "$PGX_TMP_ROOT/lean-pgx.XXXXXX")"
+case "$PGX_WORK" in
+  "$PGX_TMP_ROOT"/lean-pgx.*) ;;
+  *) echo "refusing unexpected temporary path: $PGX_WORK" >&2; exit 1 ;;
+esac
+PGX_DATA="$PGX_WORK/data"
+# PostgreSQL limits Unix-socket paths to roughly 100 bytes. Bazel test
+# sandboxes can make TEST_TMPDIR substantially longer, so only the socket
+# directory uses the conventional short temporary root. mktemp prevents
+# collisions between concurrent tests.
+PGX_SOCKET="$("$MKTEMP" -d "/tmp/lean-pgx-socket.XXXXXX")"
+case "$PGX_SOCKET" in
+  /tmp/lean-pgx-socket.*|/private/tmp/lean-pgx-socket.*) ;;
+  *) echo "refusing unexpected socket path: $PGX_SOCKET" >&2; exit 1 ;;
+esac
+PGX_LOG="$PGX_WORK/postgres.log"
+PGX_SOCAT_LOG="$PGX_WORK/socat.log"
 
 # socat reaches PostgreSQL as a Unix-socket client, so local connections
 # must require SCRAM too. Use the pinned coreutils multicall binary.

@@ -136,7 +136,10 @@ private def sortedNats (values : Array Nat) : Array Nat :=
   values.toList.mergeSort (· < ·) |>.toArray
 
 private def validateOptions (options : Options) : Except String Unit := do
-  let _ ← required "--module-prefix" options.modulePrefix
+  let modulePrefix ← required "--module-prefix" options.modulePrefix
+  let (normalized, _) ← (normalizeModulePrefix modulePrefix).mapError toString
+  unless normalized == modulePrefix do
+    throw s!"module prefix {repr modulePrefix} normalizes to {repr normalized}; use the normalized spelling in the Bazel target"
   let canonicalMajor ← required "--canonical-major" options.canonicalMajor
   if canonicalMajor == 0 then throw "--canonical-major must be positive"
   let _ ← required "--manifest" options.manifest
@@ -210,25 +213,10 @@ private def loadInputs (options : Options) : IO (Except String LoadedInput) := d
     }
   pure (.ok { manifest, queries })
 
-private def execSql (conn : Pg.Connection) (context sql : String) :
-    Async (Except String Unit) := do
-  match ← Pg.Connection.exec conn sql with
-  | .ok _ => pure (.ok ())
-  | .error error => pure (.error s!"{context}: {error}")
-
-private def replayMigrations (conn : Pg.Connection) (paths : Array String) :
-    Async (Except String Unit) := do
-  for path in paths do
-    let sql ← IO.FS.readFile path
-    match ← execSql conn s!"migration {path}" sql with
-    | .ok () => pure ()
-    | .error error => return .error error
-  pure (.ok ())
-
 private def probe (config : Pg.ConnectConfig) (options : Options) (loaded : LoadedInput) :
     Async (Except String Pgx.DatabaseIR) :=
   Pgx.Cli.withConnection config fun conn => do
-    match ← replayMigrations conn options.migrations with
+    match ← Pgx.Cli.replayMigrations conn options.migrations with
     | .error error => pure (.error error)
     | .ok () =>
       let probeConfig : Probe.Config := {
@@ -257,11 +245,6 @@ private def writeText (path contents : String) : IO Unit := do
 
 private def writeOutputs (options : Options) (database : Pgx.DatabaseIR)
     (sources : GeneratedSources) : IO (Except String Unit) := do
-  let modulePrefix ← match required "--module-prefix" options.modulePrefix with
-    | .ok value => pure value
-    | .error error => return .error error
-  unless sources.modulePrefix == modulePrefix do
-    return .error s!"module prefix {repr modulePrefix} normalizes to {repr sources.modulePrefix}; use the normalized spelling in the Bazel target"
   let typesOut ← match required "--types-out" options.typesOut with
     | .ok value => pure value
     | .error error => return .error error

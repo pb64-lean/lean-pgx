@@ -40,3 +40,32 @@ pg_live_test(
     runner = ":quickstart",
     url_stdin = True,
 )
+
+sh_binary(
+    name = "reject_copy",
+    srcs = ["reject_copy.sh"],
+    testonly = True,
+    data = [":quickstart"],
+)
+
+pg_live_test(
+    name = "reject_copy_test",
+    database = ":quickstart_db",
+    runner = ":reject_copy",
+    url_stdin = True,
+)
+
+sh_binary(
+    name = "probe_prefix",
+    srcs = ["probe_prefix.sh"],
+    testonly = True,
+    data = ["//lean/Pgx/Codegen:pgx_codegen"],
+)
+
+pg_live_test(
+    name = "probe_prefix_test",
+    database = ":quickstart_db",
+    data = [":queries"],
+    runner = ":probe_prefix",
+    url_stdin = True,
+)

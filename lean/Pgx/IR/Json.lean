@@ -582,6 +582,7 @@ instance : ToJson DomainConstraintIR where
     ("name", toJson value.name),
     ("source", toJson value.source),
     ("expression", toJson value.expression),
+    ("typeDependencies", toJson value.typeDependencies),
     ("validated", toJson value.validated)
   ]
 
@@ -591,6 +592,7 @@ instance : FromJson DomainConstraintIR where
       name := ← requiredField json "name"
       source := ← requiredField json "source"
       expression := ← requiredField json "expression"
+      typeDependencies := ← optionalField json "typeDependencies" #[]
       validated := ← optionalField json "validated" true
     }
 
@@ -900,6 +902,7 @@ instance : ToJson ConstraintIR where
     ("referencedColumns", toJson value.referencedColumns),
     ("expression", toJson value.expression),
     ("localExpression", toJson value.localExpression),
+    ("typeDependencies", toJson value.typeDependencies),
     ("enforced", toJson value.enforced),
     ("validated", toJson value.validated),
     ("deferrable", toJson value.deferrable),
@@ -933,6 +936,7 @@ instance : FromJson ConstraintIR where
       referencedColumns := ← optionalField json "referencedColumns" #[]
       expression := ← optionalField json "expression" none
       localExpression := ← optionalField json "localExpression" none
+      typeDependencies := ← optionalField json "typeDependencies" #[]
       enforced := ← optionalField json "enforced" true
       validated := ← optionalField json "validated" true
       deferrable := ← optionalField json "deferrable" false

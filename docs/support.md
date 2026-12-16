@@ -47,7 +47,10 @@ Queries are not accepted from dynamic strings, query builders, or runtime
 catalog discovery. Parameter names/nullability and result cardinality come
 from the manifest; they are not PostgreSQL proofs. Result nullability is
 conservative and widens to `Option` whenever non-null cannot be established.
-Files containing only whitespace, comments, or semicolons fail generation.
+Query files containing only whitespace, comments, or semicolons fail generation.
+Query generation and migration replay reject client `COPY ... FROM STDIN`
+and `COPY ... TO STDOUT` because both need a separate streaming protocol.
+Replay checks the whole migration file before sending its first statement.
 
 ## Lean value mapping
 
@@ -63,16 +66,22 @@ Built-in mappings:
 | `text`, `varchar`, `bpchar`, `name`, `"char"` | `String` |
 | `json`, `jsonb`, `uuid` | `String` |
 | `date` | `Std.Time.PlainDate` |
-| `time` | `Std.Time.PlainTime` |
+| `time` | `Pg.PgTime` |
 | `timestamp` | `Std.Time.PlainDateTime` |
 | `timestamptz` | `Std.Time.Timestamp` |
 | `numeric` | `Pg.PgNumeric` |
 | `interval` | `Pg.PgInterval` |
 
+`Pg.PgTime.time` wraps an ordinary `Std.Time.PlainTime`. The distinct
+`Pg.PgTime.endOfDay` represents `24:00:00`. The `oid` codec preserves the
+full unsigned 32-bit value in a Lean `Int`.
+
 Generated scalar `float4` and `float8` parameters and results use PostgreSQL's
 binary format. A `float4` parameter rounds to single precision, and its result
 widens back to Lean's `Float`. A `float8` retains double precision. When a
 domain or container needs text, the encoder uses the exact decimal value.
+Generated `bytea` domains and `bytea` container elements use PostgreSQL's
+`\x`-prefixed hex format, including for bytes outside UTF-8.
 
 Also supported:
 
@@ -103,6 +112,17 @@ PostgreSQL parses DDL and resolves names. `lean-pgx` then strictly parses a
 normalized `pg_get_constraintdef(..., true)` expression into its own typed
 constraint IR. SQL three-valued check behavior is preserved: only `false`
 violates a check; `true` and `unknown` pass.
+
+When converting an array or composite parameter, each NULL element or field
+must satisfy its domain. For example, `CHECK (VALUE > 0 AND 1 < 2)` evaluates
+to unknown at NULL and passes. Results can also contain NULLs produced without
+a fresh conversion, even for a `NOT NULL` domain. Decoders preserve those
+NULLs and validate every present domain value.
+
+Domain casts preserve identifier quoting. The probe asks PostgreSQL which
+type is visible on the session's search path. If a visible `"integer"`
+domain lies outside the configured schemas, the probe rejects the cast
+even when a selected schema has a domain of the same name.
 
 The executable subset includes:
 
@@ -138,30 +158,43 @@ diagnostic. They are not approximated as a stronger Lean proposition.
 
 ### Query propagation
 
-Domain refinements remain value-local and may propagate through present values
-in nullable results. A same-row table check propagates only when every column
-identity it references is projected directly and generic-plan analysis proves
-one non-outer occurrence of that relation. Self-join ambiguity, outer-join
-synthetic nulls, expressions, or incomplete provenance prevent propagation.
-Plans with grouping sets (`ROLLUP`, `CUBE`, or `GROUPING SETS`) can produce
-NULL subtotal keys even for `NOT NULL` columns. Their results use `Option`
-and do not inherit same-row checks.
+Domain refinements apply to present values in nullable results. A domain's
+`NOT NULL` constraint is checked at conversion. A view can still return a
+NULL of that type through an empty scalar subquery. A required result field
+needs column-level `attnotnull` evidence. PostgreSQL 18 child rows can omit
+a parent's `NOT NULL NO INHERIT` constraint, so projections of that column
+always use `Option`, including in `RETURNING`.
+
+Anti joins, outer joins, grouping sets and `MERGE` use `Option` for every
+result field. Direct `RETURNING` projections retain required target columns
+for inserts, updates and deletes. PostgreSQL 18 also supports `OLD` and `NEW`
+aliases. A potentially absent version (`OLD` on insert or `NEW` on delete)
+or an ambiguous reference uses `Option`. Both versions are present on update.
+
+A same-row table check propagates only when every column it references is
+projected directly and generic-plan analysis proves a single source row.
+Repeated scans of a materialized CTE, subquery or worktable can mix rows
+while reporting the same base-column origins. These plans, self-joins and
+plans that can introduce NULLs do not establish a same-row guarantee.
 
 ## Runtime checks
 
 Generation and attachment install and verify the configured search path,
 timezone, UTF-8 client encoding and string-literal mode. They also set and
 verify `DateStyle = ISO, MDY`, `IntervalStyle = postgres`, `bytea_output = hex`,
-and `extra_float_digits = 1`. The last setting preserves precision in text
-results such as arrays of floats. Both reject a connection with an active temporary
+`extra_float_digits = 1`, and `array_nulls = on`. The last two settings preserve
+float precision in text results and distinguish SQL NULL array elements from
+the literal string `"NULL"`. Both reject a connection with an active temporary
 namespace because temporary objects can shadow the configured schemas.
 Use a fresh physical connection if the session has created temporary objects.
 
 Attachment also checks the server major and resolves symbolic types and
 relations to local OIDs. It verifies schemas, relations, columns, domains,
 composites, arrays, ranges, multiranges, constraints, semantic indexes,
-views, routines, required extensions, and codec-package provenance. It
-returns `CheckedConnection database` only after these checks succeed.
+views, routines, required extensions, and codec-package provenance. For
+table and domain CHECKs it compares the schema-qualified type dependencies
+as well as the SQL text. It returns `CheckedConnection database` only after
+these checks succeed.
 
 On first use, each generated query prepares a deterministic named statement,
 supplies resolved parameter OIDs, and verifies parameter/result descriptors.
@@ -198,7 +231,7 @@ Implemented:
 - primary keys;
 - `MATCH SIMPLE` and `MATCH FULL` foreign keys when the referenced relation is
   included in the generated state;
-- column-only exclusion constraints; and
+- column-only exclusion constraints without a partial index predicate; and
 - pure one-occurrence insert, delete, and update specifications.
 
 `IntegrityContext` contains supported relational constraints that are enforced,
@@ -213,7 +246,7 @@ Not implemented:
 - reification/certification of a live database as a Lean state;
 - a theorem connecting query results or attachment to a logical state;
 - `MATCH PARTIAL`, temporal `PERIOD`/`WITHOUT OVERLAPS`, expression exclusion
-  keys, or references outside the generated state;
+  keys, partial exclusion predicates, or references outside the generated state.
 - cascades, `SET NULL`, `SET DEFAULT`, triggers, or generated-column effects;
 - multi-row statement transitions;
 - transaction-local `SET CONSTRAINTS`, concurrency, or isolation semantics;

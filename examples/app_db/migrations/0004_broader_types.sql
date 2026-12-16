@@ -1,5 +1,8 @@
 CREATE EXTENSION citext WITH SCHEMA app VERSION '1.6';
 
+CREATE DOMAIN app.blob AS bytea;
+CREATE DOMAIN app.positive_nullable AS int CHECK (VALUE > 0 AND 1 < 2);
+
 CREATE TYPE app.contact_card AS (
   label varchar(40),
   status app.user_status,

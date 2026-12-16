@@ -202,7 +202,7 @@ def DomainMetadata.ofIR (domain : Pgx.DomainIR) : DomainMetadata := {
   key := domain.key
   base := domain.base
   notNull := domain.notNull
-  hasChecks := !domain.localConstraints.isEmpty
+  hasChecks := domain.hasChecks
   collationDeterministic := domain.collationDeterministic
   collation := domain.collation
 }
@@ -213,6 +213,7 @@ structure Context where
   domain : Option Pgx.TypeRef := none
   enums : List Pgx.EnumIR := []
   domains : List DomainMetadata := []
+  visibleTypes : Option (Array Pgx.TypeKey) := none
   deterministicEquality : Bool := false
   deriving Repr
 
@@ -250,19 +251,28 @@ def lookupType (context : Context) (ref : Pgx.TypeRef) : Option TypeInfo :=
 def targetType (context : Context) (target : SourceSyntax.TypeName) :
     Option (TypeInfo × Bool) := do
   if !target.modifiers.isEmpty then none else do
-    let parts := match target.parts with
-      | ["boolean"] => ["pg_catalog", "bool"]
-      | ["smallint"] => ["pg_catalog", "int2"]
-      | ["integer"] | ["int"] => ["pg_catalog", "int4"]
-      | ["bigint"] => ["pg_catalog", "int8"]
-      | ["bool"] | ["int2"] | ["int4"] | ["int8"] | ["text"] | ["varchar"] =>
-          "pg_catalog" :: target.parts
-      | _ => target.parts
-    let keys := context.enums.map (·.key) ++ context.domains.map (·.key)
+    let parts : List String := match target.parts with
+      | [⟨"boolean", false⟩] => ["pg_catalog", "bool"]
+      | [⟨"smallint", false⟩] => ["pg_catalog", "int2"]
+      | [⟨"integer", false⟩] | [⟨"int", false⟩] => ["pg_catalog", "int4"]
+      | [⟨"bigint", false⟩] => ["pg_catalog", "int8"]
+      | [⟨"decimal", false⟩] | [⟨"numeric", false⟩] => ["pg_catalog", "numeric"]
+      | [⟨"character", false⟩] => ["pg_catalog", "bpchar"]
+      | [⟨"varchar", false⟩] => ["pg_catalog", "varchar"]
+      | _ => target.parts.map SourceSyntax.TypePart.value
+    let keys : List Pgx.TypeKey := context.enums.map (·.key) ++ context.domains.map (·.key)
     let candidates : List Pgx.TypeKey := match parts with
       | ["pg_catalog", name] => [{ schema := "pg_catalog", name, kind := Pgx.TypeKind.base }]
       | [schema, name] => keys.filter fun key => key.schema == schema && key.name == name
-      | [name] => keys.filter fun key => key.name == name
+      | [name] =>
+          if let some visible := context.visibleTypes then
+            visible.toList.filter (·.name == name)
+          else
+            let matchesName := keys.filter fun key => key.name == name
+            if target.parts == [SourceSyntax.TypePart.mk name false] &&
+                ["bool", "int2", "int4", "int8", "text"].contains name then
+              { schema := "pg_catalog", name, kind := .base } :: matchesName
+            else matchesName
       | _ => []
     match candidates with
     | [key] => pure (← lookupType context { key }, key.kind == .domain)
@@ -554,20 +564,24 @@ theorem Translation.acceptance (context : Context) (source : String) (validated 
   rw [agreement]
 
 def Context.forTable (relation : Pgx.RelationIR) (enums : Array Pgx.EnumIR)
-    (domains : Array Pgx.DomainIR) (deterministicEquality : Bool := false) : Context := {
+    (domains : Array Pgx.DomainIR) (deterministicEquality : Bool := false)
+    (visibleTypes : Option (Array Pgx.TypeKey) := none) : Context := {
   columns := relation.columns.toList.map fun column =>
     (column.name, column.ty, column.collationDeterministic, column.collation)
   relation := some relation.key
   enums := enums.toList
   domains := domains.toList.map DomainMetadata.ofIR
+  visibleTypes
   deterministicEquality
 }
 
 def Context.forDomain (domain : Pgx.DomainIR) (enums : Array Pgx.EnumIR)
-    (domains : Array Pgx.DomainIR) (deterministicEquality : Bool := false) : Context := {
+    (domains : Array Pgx.DomainIR) (deterministicEquality : Bool := false)
+    (visibleTypes : Option (Array Pgx.TypeKey) := none) : Context := {
   domain := some { key := domain.key }
   enums := enums.toList
   domains := domains.toList.map DomainMetadata.ofIR
+  visibleTypes
   deterministicEquality
 }
 

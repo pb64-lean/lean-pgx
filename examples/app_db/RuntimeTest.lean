@@ -1,4 +1,5 @@
 import Pgx.Cli
+import Pgx.Test.LiveProbe
 import AppDb
 
 /-!
@@ -65,7 +66,7 @@ private def numeric! (context value : String) : Async Pg.PgNumeric :=
   | .ok parsed => pure parsed
   | .error error => fail s!"{context}: {error}"
 
-private def plainTime! (context value : String) : Async Std.Time.PlainTime :=
+private def pgTime! (context value : String) : Async Pg.PgTime :=
   match Pg.PgDecode.decodeText Pg.Oid.time value with
   | .ok parsed => pure parsed
   | .error error => fail s!"{context}: {error}"
@@ -82,6 +83,9 @@ private def expectConstraintViolation (context expectedConstraint : String)
   | .ok _ => fail s!"{context}: unexpectedly decoded successfully"
 
 private def verifyGeneratedNotValidMetadata : Async Unit := do
+  if AppDb.database.relations.any (fun relation => relation.key.schema != "app") ||
+      AppDb.Constraints.all.any (fun constraint => constraint.relation.schema != "app") then
+    fail "the generated contract included an excluded relation or CHECK"
   let some constraint := AppDb.Constraints.all.find?
       (fun constraint => constraint.name == "users_organization_id_positive")
     | fail "generated metadata omitted the NOT VALID table constraint"
@@ -96,15 +100,6 @@ private def installOidFillers (conn : Pg.Connection) : Async Unit := do
     "CREATE DOMAIN lean_pgx_oid_filler.filler_domain AS text CHECK (VALUE <> '')"
   let _ ← pg! "create OID-shifting filler types" (← conn.exec sql)
   pure ()
-
-private def replayMigrations (conn : Pg.Connection) (paths : Array String) :
-    Async Unit := do
-  for path in paths do
-    let sql ← try
-      IO.FS.readFile path
-    catch error =>
-      fail s!"read migration {path}: {error}"
-    let _ ← pg! s!"apply migration {path}" (← conn.exec sql)
 
 private def attach! (context : String) (conn : Pg.Connection) :
     Async (Pgx.Typed.CheckedConnection AppDb.database) := do
@@ -276,12 +271,57 @@ private def exerciseGeneratedQueries
       joinedUser.val.profileBio.isNone && joinedUser.val.avatarUrl.isNone do
     fail "LEFT JOIN nullable decode produced unexpected field values"
 
+  let anti ← typed! "project the missing side of an anti join"
+    (← AppDb.Queries.AntiJoin.run conn {})
+  unless anti.val.userId.isNone do
+    fail "anti join returned a present profile key"
+
+  let scalar ← typed! "project a NOT NULL domain from an empty scalar subquery"
+    (← AppDb.Queries.NullableDomain.run conn {})
+  unless scalar.val.missing.isNone && scalar.val.prefix_value == some 1 do
+    fail "domain view or reserved field name decoded incorrectly"
+  let some card := scalar.val.card | fail "missing domain composite"
+  unless card.id.isNone && (card.items matches some #[none]) do
+    fail "domain composite lost a NULL field or nested NULL element"
+  let array ← typed! "project an array of a NOT NULL domain"
+    (← AppDb.Queries.NullableDomainArray.run conn {})
+  let some xs := array.val.xs | fail "missing domain array"
+  unless xs matches #[none] do fail "domain array lost its NULL element"
+  unless AppDb.Types.AppNnArray.validate xs matches .error (.checkFailed _) do
+    fail "fresh domain array conversion accepted a NULL element"
+  unless AppDb.Types.AppNnCard.validate { id := none, items := none } matches
+      .error (.checkFailed _) do
+    fail "fresh composite conversion accepted a NULL domain field"
+
   match ← AppDb.Queries.GetUserById.run conn { id := found.val.id + 1000000 } with
   | .error (.cardinality _ _) => pure ()
   | .error error =>
     fail s!"missing exactlyOne row returned the wrong error: {error}"
   | .ok _ =>
     fail "missing exactlyOne row unexpectedly decoded successfully"
+
+private def exerciseContainerParameters
+    (conn : Pgx.Typed.CheckedConnection AppDb.database) : Async Unit := do
+  let bytes := ByteArray.mk #[0, 34, 44, 92, 255]
+  let .ok blob := AppDb.Types.AppBlob.validate { toBase := bytes }
+    | fail "blob validation failed"
+  let labels := #[none, some "NULL"]
+  let row ← typed! "echo container parameters" (← AppDb.Queries.EchoContainers.run conn {
+    blobs := #[some blob, none], labels, items := #[none]
+  })
+  unless row.val.blobs.map (·.map (·.map AppDb.Types.AppBlob.toBase)) ==
+      some #[some bytes, none] do
+    fail "bytea-backed domain array did not round-trip its bytes and NULL"
+  unless row.val.labels == some labels do
+    fail "text array confused a NULL element with the literal string NULL"
+  for items in #[row.val.boundItems, row.val.nullableItems] do
+    unless items matches some #[none] do
+      fail "nullable domain array did not preserve its NULL element"
+  let span (lower : String) : Pgx.Typed.PgRange String :=
+    .span (some { value := lower, inclusive := true }) (some { value := "z", inclusive := false })
+  unless row.val.quotedRange == some (span "a\"b") &&
+      row.val.braceRange == some (span "a{b") do
+    fail "text range did not decode PostgreSQL's doubled quote or unquoted brace"
 
 private def exerciseFloatParameters
     (conn : Pgx.Typed.CheckedConnection AppDb.database) : Async Unit := do
@@ -386,6 +426,10 @@ private def exerciseSelfJoinProvenance
     (← AppDb.Queries.MixUserRows.run conn { leftEmail, rightEmail })
   unless mixed.val.leftStatus == .disabled && mixed.val.rightDisplayName.isNone do
     fail "self-join projection decoded unexpected field values"
+  let bounds ← typed! "decode columns from distinct rows of a materialized CTE"
+    (← AppDb.Queries.MixCteRows.run conn {})
+  unless bounds.val.lo == 3 && bounds.val.hi == 2 do
+    fail "materialized CTE self-join decoded unexpected bounds"
 
 private def exerciseBroaderTypes
     (conn : Pgx.Typed.CheckedConnection AppDb.database) : Async Unit := do
@@ -434,7 +478,7 @@ private def exerciseBroaderTypes
       (some { value := 40, inclusive := false })
   let scores : AppDb.Types.AppScoreMultirange := #[score, otherScore]
   let amount ← numeric! "parse numeric(6,2) fixture" "1234.50"
-  let observedAt ← plainTime! "parse time(3) fixture" "12:34:56.789"
+  let observedAt ← pgTime! "parse time(3) fixture" "12:34:56.789"
   let nickname := "MiXeD-Case"
   let aliases : AppDb.Types.AppCitext :=
     #[some "Primary", none, some "SECONDARY"]
@@ -447,7 +491,7 @@ private def exerciseBroaderTypes
     })
   unless stored.val.statuses == statuses do
     fail "enum array did not round-trip, including its NULL element"
-  unless stored.val.emails.val.map (fun value => value.map emailBase) ==
+  unless stored.val.emails.map (fun value => value.map emailBase) ==
       emails.val.map (fun value => value.map emailBase) do
     fail "domain array did not round-trip"
   unless stored.val.card.val.label == card.val.label &&
@@ -457,7 +501,7 @@ private def exerciseBroaderTypes
   unless stored.val.score == score && stored.val.scores == scores do
     fail "range or multirange did not round-trip"
   unless stored.val.amount.toString == "1234.50" &&
-      stored.val.observedAt.toNanoseconds == observedAt.toNanoseconds do
+      stored.val.observedAt == observedAt do
     fail "numeric/time type-modifier values did not round-trip"
   unless stored.val.nickname == nickname && stored.val.aliases == aliases do
     fail "extension package scalar or nested array codec did not round-trip"
@@ -483,7 +527,9 @@ private def exerciseBroaderTypes
       functionRow.val.statusCount == some 3 do
     fail "table-valued function query returned unexpected values"
 
-  unless AppDb.Constraints.views.size == 1 &&
+  unless AppDb.Constraints.views.size == 2 &&
+      AppDb.Constraints.views.any (fun view =>
+        view.relation == { schema := "app", name := "empty_scalar" }) &&
       AppDb.Constraints.views.any (fun view =>
         view.relation == { schema := "app", name := "type_sample_summary" }) do
     fail "generated metadata did not isolate the application view"
@@ -690,11 +736,26 @@ private def exerciseRangeMetadataDrift
     let _ ← attach! "reattach after restoring range metadata" conn
     pure ()
 
+private def exercisePartialExclusion (raw : Pg.Connection) : Async Unit := do
+  let key : Pgx.ConstraintKey := {
+    relation := { schema := "app", name := "partial_cases" }, name := "active_only"
+  }
+  unless AppDb.Constraints.indexes.any (fun index =>
+      index.relation == key.relation && index.exclusion && index.predicate.isSome) &&
+      AppDb.Logic.unsupportedRelationalConstraints.any (fun entry =>
+        entry.1 == key && entry.2.contains "partial exclusion") &&
+      !AppDb.Logic.modeledConstraints.contains key do
+    fail "partial exclusion must retain its predicate without an unconditional Holds"
+  let _ ← pg! "insert two rows outside the exclusion predicate" (← raw.exec
+    "INSERT INTO app.partial_cases VALUES (1, false), (1, false)")
+  pure ()
+
 private def runAcceptance (options : Options) : Async Unit := do
   let config ← Pgx.Cli.readConfig options.url
   withConnection config fun raw => do
+    Pgx.Test.LiveProbe.exercise raw
     installOidFillers raw
-    replayMigrations raw options.migrations
+    if let .error error ← Pgx.Cli.replayMigrations raw options.migrations then fail error
     verifyGeneratedNotValidMetadata
     withConnection config fun shadowed => do
       let _ ← pg! "create shadowing temp table" (← shadowed.exec
@@ -702,17 +763,25 @@ private def runAcceptance (options : Options) : Async Unit := do
       expectSchemaDriftContaining "active temporary schema" shadowed
     let _ ← pg! "override text formats" (← raw.exec
       "SET DateStyle TO 'SQL, DMY'; SET IntervalStyle TO 'sql_standard'; \
-       SET bytea_output TO 'escape'; SET extra_float_digits TO -8")
+       SET bytea_output TO 'escape'; SET extra_float_digits TO -8; SET array_nulls TO off")
     let checked ← attach! "attach generated AppDb" raw
     let formats ← pg! "check installed text formats" (← raw.query
       "SELECT current_setting('DateStyle'), current_setting('IntervalStyle'), \
-       current_setting('bytea_output'), current_setting('extra_float_digits')")
+       current_setting('bytea_output'), current_setting('extra_float_digits'), \
+       current_setting('array_nulls')")
     let #[result] := formats | fail "expected one text format readback"
     unless result.rows == #[#[some "ISO, MDY".toUTF8, some "postgres".toUTF8,
-        some "hex".toUTF8, some "1".toUTF8]] do
+        some "hex".toUTF8, some "1".toUTF8, some "on".toUTF8]] do
       fail "attachment did not restore compatible text formats"
+    exercisePartialExclusion raw
+    let endpoints ← typed! "echo PostgreSQL endpoints" (← AppDb.Queries.EchoEndpoints.run checked
+      { endTime := .endOfDay, objectId := 4294967295 })
+    unless endpoints.val.endTime == some .endOfDay &&
+        endpoints.val.objectId == some 4294967295 do
+      fail "PostgreSQL time or oid lost its upper endpoint"
     exerciseSourceContracts raw checked
     exerciseIntervalTypmods raw
+    exerciseContainerParameters checked
     exerciseFloatParameters checked
     exercisePreparedIdentity checked
     exerciseTransientPrepareFailure raw checked

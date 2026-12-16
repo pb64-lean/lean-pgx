@@ -1,0 +1,1 @@
+DELETE FROM app.p RETURNING old.id;

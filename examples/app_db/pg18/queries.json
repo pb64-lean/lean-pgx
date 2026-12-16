@@ -1,0 +1,9 @@
+{
+  "supportedServerMajors": [18],
+  "insert_as_old.sql": {"leanName": "InsertAsOld", "cardinality": "many", "parameters": []},
+  "delete_as_new.sql": {"leanName": "DeleteAsNew", "cardinality": "many", "parameters": []},
+  "insert_returning_prev.sql": {"leanName": "InsertReturningPrev", "cardinality": "exactlyOne", "parameters": []},
+  "mix_inherited.sql": {"leanName": "MixInherited", "cardinality": "exactlyOne", "parameters": []},
+  "select_inherited.sql": {"leanName": "SelectInherited", "cardinality": "exactlyOne", "parameters": []},
+  "delete_inherited.sql": {"leanName": "DeleteInherited", "cardinality": "exactlyOne", "parameters": []}
+}

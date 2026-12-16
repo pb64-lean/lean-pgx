@@ -39,16 +39,16 @@ archive_override(
 
 archive_override(
     module_name = "pg-lean",
-    urls = ["https://github.com/pb64-lean/pg-lean/archive/06dbb73bb184d9da506976208fe52c8a08280035.tar.gz"],
-    strip_prefix = "pg-lean-06dbb73bb184d9da506976208fe52c8a08280035",
-    integrity = "sha256-PioOvvt4jK1QQ2dmMEgH8kjEwdt7lb5BxKusPZ8b3zw=",
+    urls = ["https://github.com/pb64-lean/pg-lean/archive/0e64ec3b5a895ffcde83530d8e22da10317aaeef.tar.gz"],
+    strip_prefix = "pg-lean-0e64ec3b5a895ffcde83530d8e22da10317aaeef",
+    integrity = "sha256-GgAppBZZUly21y0UwkGAKpx+8chWKeJIfrM/nilaHt0=",
 )
 
 archive_override(
     module_name = "tls13-lean",
-    urls = ["https://github.com/pb64-lean/tls13-lean/archive/a7077f0071de8abedc724d968f60d0c770a4b227.tar.gz"],
-    strip_prefix = "tls13-lean-a7077f0071de8abedc724d968f60d0c770a4b227",
-    integrity = "sha256-g7EMNbspnznr77/k3XJrqVmmg6bvSht25ezMvBUwCZs=",
+    urls = ["https://github.com/pb64-lean/tls13-lean/archive/025ec49c68e3a6ef5f1745d3e3e52258b44a54c7.tar.gz"],
+    strip_prefix = "tls13-lean-025ec49c68e3a6ef5f1745d3e3e52258b44a54c7",
+    integrity = "sha256-jWFaMc2SIsA/He6vezl9RIdiDr+XqG9FcnDx/SDYYI0=",
 )
 
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")

@@ -215,6 +215,51 @@ private def checkUnsafeNativeNotNullRejection : IO Unit := do
       assert! message.contains "duplicate normalized constraint identity"
   | .ok _ => panic! "synthetic NOT NULL identity collision was accepted"
 
+private def checkReturning : IO Unit := do
+  for operation in #["Insert", "Delete", "Update", "Merge"] do
+    let returning := analyzeQueryPlanJson (
+      "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"" ++ operation ++
+      "\",\"Output\":[\"old.id\",\"new.id\"],\"Plans\":[" ++
+      "{\"Node Type\":\"Seq Scan\",\"Schema\":\"app\",\"Relation Name\":\"users\"}]}}]")
+    assert! returning.outerJoins == .uncertain
+    assert! returning.rowPreservedRelations.isEmpty
+  let insertPlan :=
+    "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"Insert\"," ++
+    "\"Schema\":\"app\",\"Relation Name\":\"users\",\"Alias\":\"u\"," ++
+    "\"Output\":[\"u.id\",\"old.id\",\"new.id\",\"(SubPlan 1)\"]," ++
+    "\"Plans\":[{\"Node Type\":\"Result\"}]}}]"
+  let insert := analyzeQueryPlanJson insertPlan
+  assert! insert.outerJoins == .noOuterJoin && insert.rowPreservedRelations.isEmpty
+  let some returning := insert.returning | panic! "missing RETURNING plan"
+  let id : Pgx.QueryColumnIR := {
+    name := "id", ty := intType, nullable := false, origin := some { relation, name := "id" }
+  }
+  let columns := Array.replicate 4 id
+  let sql := "INSERT INTO app.users AS u VALUES (1) RETURNING "
+  assert! returning.presentColumns (sql ++ "id, old.id, new.id, (SELECT old.id)") true columns ==
+    #[true, false, true, false]
+  assert! returning.presentColumns
+    (sql ++ "WITH (OLD AS new, NEW AS old) id, old.id, new.id, (SELECT new.id)") true columns ==
+    #[true, true, false, false]
+  let quoted := { returning with output := #["\"X.y\".id", "\"N\"\"n\".id", "other.id", "u.id"] }
+  assert! quoted.presentColumns
+    (sql ++ "/* returning */ WITH (NEW AS \"N\"\"n\", OLD AS \"X.y\") \"X.y\".id, \"N\"\"n\".id, other.id, u.id")
+    true columns == #[false, true, false, true]
+  -- A single alias can take over the opposite version's default name.
+  let takeover := { returning with output := #["new.id"] }
+  assert! takeover.presentColumns (sql ++ "WITH (OLD AS new) new.id") true #[id] == #[false]
+  -- DELETE may print a bare target column. Exercise qualified output too.
+  let asNew := { returning with
+    operation := "Delete", targetAlias := "new", output := #["new.id", "old.id"] }
+  let delete := "DELETE FROM app.users AS new USING app.users AS src RETURNING "
+  assert! asNew.presentColumns (delete ++ "new.id, old.id") true #[id, id] == #[true, true]
+  assert! asNew.presentColumns (delete ++ "WITH (NEW AS old) new.id, old.id") true #[id, id] ==
+    #[true, false]
+  assert! returning.presentColumns (sql ++ "id") true #[id] == #[false]
+  assert! (analyzeQueryPlanJson (insertPlan.replace "\"Result\"" "\"Hash Join\",\"Join Type\":\"Left\"")).outerJoins ==
+    .outerJoin
+  assert! (analyzeQueryPlanJson (insertPlan.replace "Insert" "Merge")).outerJoins == .uncertain
+
 def main : IO UInt32 := do
   assert! (validateConfig validConfig).isOk
   assert! (validateConfig packageConfig).isOk
@@ -467,6 +512,8 @@ def main : IO UInt32 := do
   assert! analyzeOuterJoinPlanJson innerPlan == .noOuterJoin
   assert! analyzeOuterJoinPlanJson leftPlan == .outerJoin
   assert! analyzeOuterJoinPlanJson fullPlan == .outerJoin
+  assert! analyzeOuterJoinPlanJson (leftPlan.replace "Left" "Anti") == .outerJoin
+  checkReturning
   for strategy in #["Mixed", "Sorted", "Hashed"] do
     let grouping := analyzeQueryPlanJson (
       "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Strategy\":\"" ++ strategy ++ "\"," ++
@@ -482,10 +529,30 @@ def main : IO UInt32 := do
   let selfJoin := analyzeQueryPlanJson selfJoinPlan
   assert! selfJoin.outerJoins == .noOuterJoin
   assert! selfJoin.rowPreservedRelations.isEmpty
+  let unidentified := analyzeQueryPlanJson (
+    twoRelationPlan.replace "\"Relation Name\":\"profiles\"," "")
+  assert! unidentified.outerJoins == .noOuterJoin
+  assert! unidentified.rowPreservedRelations.isEmpty
+  let singleConsumer := analyzeQueryPlanJson (
+    "[{\"Plan\":{\"Node Type\":\"Subquery Scan\",\"Plans\":[" ++
+    "{\"Node Type\":\"Seq Scan\",\"Schema\":\"app\",\"Relation Name\":\"users\"}]}}]")
+  assert! singleConsumer.rowPreservedRelations == #[relation]
+  for kind in #["CTE Scan", "Subquery Scan", "WorkTable Scan"] do
+    let repeated := analyzeQueryPlanJson (
+      "[{\"Plan\":{\"Node Type\":\"Nested Loop\",\"Join Type\":\"Inner\",\"Plans\":[" ++
+      "{\"Node Type\":\"Seq Scan\",\"Schema\":\"app\",\"Relation Name\":\"users\"}," ++
+      "{\"Node Type\":\"" ++ kind ++ "\",\"Alias\":\"a\"}," ++
+      "{\"Node Type\":\"" ++ kind ++ "\",\"Alias\":\"b\"}]}}]")
+    assert! repeated.outerJoins == .noOuterJoin
+    assert! repeated.rowPreservedRelations.isEmpty
   let twoRelations := analyzeQueryPlanJson twoRelationPlan
   assert! twoRelations.outerJoins == .noOuterJoin
   assert! twoRelations.rowPreservedRelations == #[relation,
     { schema := "app", name := "profiles" }]
+  let child : Pgx.RelationKey := { schema := "app", name := "profiles" }
+  let inheritance := #[(relation, child)]
+  assert! (analyzeQueryPlanJson singleRelationPlan inheritance).rowPreservedRelations == #[relation]
+  assert! (analyzeQueryPlanJson twoRelationPlan inheritance).rowPreservedRelations == #[child]
   assert! (analyzeQueryPlanJson leftPlan).rowPreservedRelations.isEmpty
   assert! analyzeOuterJoinPlanJson
     "[{\"Plan\":{\"Node Type\":\"Future Scan\"}}]" == .uncertain

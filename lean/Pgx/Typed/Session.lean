@@ -29,14 +29,16 @@ structure Environment where
   intervalStyle : String
   byteaOutput : String
   extraFloatDigits : String
+  arrayNulls : String
   tempSchema : String
   deriving Repr, DecidableEq
 
-/-- Fixed text codec formats. A temporary namespace can silently precede
+/-- Fixed text codec formats. Array input must interpret an unquoted NULL
+as a missing element. A temporary namespace can silently precede
 the entire configured path and is invisible to `current_schemas(false)`. -/
 @[expose] def expectedEnvironment : Environment :=
   { dateStyle := "ISO, MDY", intervalStyle := "postgres", byteaOutput := "hex",
-    extraFloatDigits := "1", tempSchema := "0" }
+    extraFloatDigits := "1", arrayNulls := "on", tempSchema := "0" }
 
 inductive Command where
   | currentSetting (connection : Pg.Connection) (name : String)
@@ -56,11 +58,12 @@ inductive Command where
       s!"SELECT pg_catalog.set_config('DateStyle', {sqlLiteral expectedEnvironment.dateStyle}, false), \
          pg_catalog.set_config('IntervalStyle', {sqlLiteral expectedEnvironment.intervalStyle}, false), \
          pg_catalog.set_config('bytea_output', {sqlLiteral expectedEnvironment.byteaOutput}, false), \
-         pg_catalog.set_config('extra_float_digits', {sqlLiteral expectedEnvironment.extraFloatDigits}, false)"
+         pg_catalog.set_config('extra_float_digits', {sqlLiteral expectedEnvironment.extraFloatDigits}, false), \
+         pg_catalog.set_config('array_nulls', {sqlLiteral expectedEnvironment.arrayNulls}, false)"
   | .readEnvironment _ =>
       "SELECT pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('IntervalStyle'), \
        pg_catalog.current_setting('bytea_output'), pg_catalog.current_setting('extra_float_digits'), \
-       pg_catalog.pg_my_temp_schema()"
+       pg_catalog.current_setting('array_nulls'), pg_catalog.pg_my_temp_schema()"
   | .effectiveSearchPath _ =>
       "SELECT schema_name FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) \
        WITH ORDINALITY AS path(schema_name, ordinal) ORDER BY ordinal"
@@ -97,7 +100,8 @@ inductive Command where
     intervalStyle := ← cellAt context row 1
     byteaOutput := ← cellAt context row 2
     extraFloatDigits := ← cellAt context row 3
-    tempSchema := ← cellAt context row 4
+    arrayNulls := ← cellAt context row 4
+    tempSchema := ← cellAt context row 5
   }
 
 @[expose] def setting (name : String) (result : Except Pg.Error (Array Pg.Rows)) :

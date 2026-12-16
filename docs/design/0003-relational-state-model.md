@@ -52,10 +52,10 @@ The implemented subset emits lifecycle metadata and `Holds` for:
 - primary keys;
 - `MATCH SIMPLE` and `MATCH FULL` foreign keys whose referenced table is in
   the generated state; and
-- column-only exclusion constraints.
+- column-only exclusion constraints on non-partial indexes.
 
 Unsupported relational constraints are retained in a generated inventory with
-a reason. Expression-based exclusion keys, `MATCH PARTIAL`, temporal
+a reason. Partial exclusion predicates, expression keys, `MATCH PARTIAL`, temporal
 `PERIOD`/`WITHOUT OVERLAPS`, and out-of-state references are not approximated.
 
 `IntegrityContext semantics phase state` collects only modeled constraints that

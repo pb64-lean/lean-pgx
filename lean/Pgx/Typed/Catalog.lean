@@ -5,6 +5,7 @@ public import Pgx.Typed.Preparation
 public import Pgx.Typed.CatalogContract
 public import Pgx.Typed.Session
 public import Pg.Connection
+import Pgx.CheckDependencies
 
 public section
 
@@ -249,7 +250,8 @@ private def domainCheckCatalogSql : String :=
   "(EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS dep " ++
   "WHERE dep.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass " ++
   "AND dep.objid = c.oid " ++
-  "AND dep.refclassid = 'pg_catalog.pg_operator'::pg_catalog.regclass))::text " ++
+  "AND dep.refclassid = 'pg_catalog.pg_operator'::pg_catalog.regclass))::text, " ++
+  CheckDependencies.sql "c" ++ " " ++
   "FROM pg_catalog.pg_type AS t " ++
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = t.typnamespace " ++
   "JOIN pg_catalog.pg_constraint AS c ON c.contypid = t.oid " ++
@@ -378,6 +380,20 @@ private def parseLiveType (row : Array (Option ByteArray)) : Except Error LiveTy
     multirangeRange
   }
 
+private def liveTypeRefByOid (types : Array LiveType) (context : String)
+    (oid : UInt32) : Except Error Pgx.TypeRef := do
+  let candidates := types.filter (fun value => value.oid == oid)
+  let some ty := candidates[0]?
+    | throw (drift s!"{context}: PostgreSQL type OID {oid} is missing")
+  unless candidates.size == 1 do
+    throw (drift s!"{context}: PostgreSQL type OID {oid} is ambiguous")
+  pure { key := ty.key }
+
+private def checkTypesByOid (types : Array LiveType) (oids : String) :=
+  CheckDependencies.resolve oids fun value => do
+    let context := "read CHECK type dependencies"
+    liveTypeRefByOid types context (← parseUInt32 context value)
+
 private def loadDomainChecks (conn : Pg.Connection) (types : Array LiveType) :
     Async (Except Error (Array LiveType)) := do
   match ← queryOne conn "read domain constraints" domainCheckCatalogSql with
@@ -398,6 +414,7 @@ private def loadDomainChecks (conn : Pg.Connection) (types : Array LiveType) :
           (← cell "read domain constraints" row 6)
         pure ({ schema, name, kind := .domain }, {
           name := checkName, definition, validated, functionDependency, operatorDependency
+          typeDependencies := ← checkTypesByOid types (← cell "read domain constraints" row 7)
         })
       match parsed with
       | .error error => return .error error
@@ -486,9 +503,8 @@ structure LiveColumn where
   nullable : Bool
   collationDeterministic : Bool := true
   collation : Option Pgx.CollationKey := none
-  /-- Relation-level nullability before a domain's own NOT NULL bit is
-  folded into `nullable`.  This is the cross-version source for canonical
-  relation NOT NULL constraints. -/
+  /-- Relation-level NOT NULL, independent of a domain's conversion checks.
+  This is the cross-version source for canonical NOT NULL constraints. -/
   attributeNotNull : Bool
 
 structure LiveRelation where
@@ -508,7 +524,7 @@ private def columnCatalogSql : String :=
   "SELECT ns.nspname, c.relname, a.attname, a.attnum::text, " ++
   "tns.nspname, t.typname, " ++ kindSql "t" ++ ", " ++
   "CASE WHEN a.atttypmod = -1 THEN NULL ELSE a.atttypmod::text END, " ++
-  "(NOT (a.attnotnull OR t.typnotnull))::text, a.attnotnull::text, " ++
+  "a.attnotnull::text, " ++
   "COALESCE(coll.collisdeterministic, true)::text, cns.nspname, coll.collname " ++
   "FROM pg_catalog.pg_class AS c " ++
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = c.relnamespace " ++
@@ -543,16 +559,15 @@ private def parseLiveColumn (row : Array (Option ByteArray)) :
   let typmod ← match ← cell? context row 7 with
     | none => pure none
     | some value => some <$> parseInt32 context value
-  let nullable ← parseBool context (← cell context row 8)
-  let attributeNotNull ← parseBool context (← cell context row 9)
-  let collationDeterministic ← parseBool context (← cell context row 10)
-  let collation ← match ← cell? context row 11, ← cell? context row 12 with
+  let attributeNotNull ← parseBool context (← cell context row 8)
+  let collationDeterministic ← parseBool context (← cell context row 9)
+  let collation ← match ← cell? context row 10, ← cell? context row 11 with
     | none, none => pure none
     | some schema, some name => pure (some { schema, name })
     | _, _ => throw (drift s!"{context}: incomplete column collation identity")
   pure ({ schema := relationSchema, name := relationName }, {
     name, attnum, ty := { key := { schema := typeSchema, name := typeName, kind := typeKind }, typmod },
-    nullable, attributeNotNull, collationDeterministic, collation
+    nullable := !attributeNotNull, attributeNotNull, collationDeterministic, collation
   })
 
 private def loadRelations (conn : Pg.Connection) :
@@ -580,15 +595,6 @@ private def loadRelations (conn : Pg.Connection) :
             relation with columns := relation.columns.push column
           }
       pure (.ok relations)
-
-private def liveTypeRefByOid (types : Array LiveType) (context : String)
-    (oid : UInt32) : Except Error Pgx.TypeRef := do
-  let candidates := types.filter (fun value => value.oid == oid)
-  let some ty := candidates[0]?
-    | throw (drift s!"{context}: PostgreSQL type OID {oid} is missing")
-  unless candidates.size == 1 do
-    throw (drift s!"{context}: PostgreSQL type OID {oid} is ambiguous")
-  pure { key := ty.key }
 
 private def operatorKeyByOperandOids (types : Array LiveType) (context schema name : String)
     (leftOid rightOid : UInt32) : Except Error Pgx.OperatorKey := do
@@ -837,7 +843,7 @@ def relationalConstraintCatalogSql (serverMajor : Nat) : String :=
   "CASE WHEN con.contype = 'f' THEN con.confmatchtype::text END, " ++
   "CASE WHEN con.contype = 'f' THEN con.confupdtype::text END, " ++
   "CASE WHEN con.contype = 'f' THEN con.confdeltype::text END, " ++
-  "COALESCE(i.indnullsnotdistinct, false)::text " ++
+  "COALESCE(i.indnullsnotdistinct, false)::text, " ++ CheckDependencies.sql "con" ++ " " ++
   "FROM pg_catalog.pg_constraint AS con " ++
   "JOIN pg_catalog.pg_class AS c ON c.oid = con.conrelid " ++
   "JOIN pg_catalog.pg_namespace AS ns ON ns.oid = c.relnamespace " ++
@@ -1077,6 +1083,7 @@ private def loadRelationalConstraints (conn : Pg.Connection) (serverMajor : Nat)
         let nullsNotDistinct ← parseBool context (← cell context row 24)
         pure { oid, ir := {
           relation, name, kind, referencedRelation, expression,
+          typeDependencies := ← checkTypesByOid types (← cell context row 25)
           enforced, validated, deferrable, initiallyDeferred, parent, isLocal,
           inheritanceCount, noInherit, period, supportingIndex,
           uniqueNullPolicy := if nullsNotDistinct then .notDistinct else .distinct,
@@ -1555,14 +1562,6 @@ def metadataSchemas (db : DatabaseDesc) : Array String := Id.run do
 private def sortedStrings (values : Array String) : Array String :=
   values.toList.mergeSort (fun left right => compare left right == .lt) |>.toArray
 
-private def catalogConstraintView (value : Pgx.ConstraintIR) : Pgx.ConstraintIR :=
-  { value with
-    -- The typed local expression is a code-generation derivation of the
-    -- normalized catalog definition, not an independent live-catalog field.
-    localExpression := none
-    foreignKeyDeleteSetColumns := sortedStrings value.foreignKeyDeleteSetColumns
-  }
-
 namespace Internal
 
 /-- Compare relation constraints as an unordered, duplicate-free collection.
@@ -1583,8 +1582,8 @@ def validateConstraintMetadata (expected actual : Array Pgx.ConstraintIR) :
       | throw (drift s!"required constraint metadata is missing: {key}")
     unless candidates.size == 1 do
       throw (drift s!"constraint metadata identity is ambiguous: {key}")
-    let want := catalogConstraintView want
-    let found := catalogConstraintView found
+    let want := CatalogContract.canonicalConstraint want
+    let found := CatalogContract.canonicalConstraint found
     unless found == want do
       throw (drift s!"constraint metadata drift for {key}: expected \
         {repr want}, received {repr found}")

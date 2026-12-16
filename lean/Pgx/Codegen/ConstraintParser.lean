@@ -203,7 +203,7 @@ private inductive RawBinary where
 
 private structure TypeSyntax where
   offset : Nat
-  parts : Array String
+  parts : Array SourceSyntax.TypePart
   modifiers : Array String := #[]
   deriving Repr, BEq
 
@@ -323,13 +323,13 @@ private def expectKind (wanted : TokenKind) (description : String) : ParseM Toke
             s!"operator {value} is not supported in local constraints"
       | _ => parseFailure .syntax offset s!"expected {description}"
 
-private def parseWord : ParseM (String × Nat) := do
+private def parseWord : ParseM (SourceSyntax.TypePart × Nat) := do
   let token ← take
   match token.kind with
-  | .word value _ => pure (value, token.start)
+  | .word value quoted => pure (⟨value, quoted⟩, token.start)
   | _ => parseFailure .syntax token.start "expected an identifier"
 
-private def parseNameParts : ParseM (Array String × Nat) := do
+private def parseNameParts : ParseM (Array SourceSyntax.TypePart × Nat) := do
   let (first, offset) ← parseWord
   let mut parts := #[first]
   while (← consumeKind .dot).isSome do
@@ -340,12 +340,12 @@ private def parseNameParts : ParseM (Array String × Nat) := do
 private def parseTypeSyntax : ParseM TypeSyntax := do
   let (initialParts, offset) ← parseNameParts
   let mut parts := initialParts
-  if parts.size == 1 && parts[0]! == "character" then
+  if parts == #[⟨"character", false⟩] then
     if (← consumeWord "varying").isSome then
       parts := #["pg_catalog", "varchar"]
     else
       parts := #["pg_catalog", "bpchar"]
-  else if parts.size == 1 && parts[0]! == "double" then
+  else if parts == #[⟨"double", false⟩] then
     if (← consumeWord "precision").isSome then
       parts := #["pg_catalog", "float8"]
   let mut modifiers : Array String := #[]
@@ -467,7 +467,7 @@ private partial def parsePrimary : ParseM RawExpr := do
         let mut parts := #[value]
         while (← consumeKind .dot).isSome do
           let (part, _) ← parseWord
-          parts := parts.push part
+          parts := parts.push part.value
         if (← consumeKind .lparen).isSome then
           if parts == #["position"] || parts == #["pg_catalog", "position"] then
             let substring ← parseOr
@@ -551,17 +551,36 @@ private structure Scope where
   domainValue : Option Pgx.TypeRef := none
   enums : Array Pgx.EnumIR := #[]
   domains : Array Pgx.DomainIR := #[]
+  visibleTypes : Option (Array Pgx.TypeKey) := none
   deterministicTextEquality : Bool := false
 
 /-- Capabilities which must be established from catalog/session metadata rather
 than guessed from SQL spelling. -/
 structure Options where
   deterministicTextEquality : Bool := false
+  /-- The live probe supplies all visible types, including outside the
+  configured schemas. A missing definition must fail closed. -/
+  visibleTypes : Option (Array Pgx.TypeKey) := none
   deriving Repr, BEq, Inhabited
 
 private def builtinRef (name : String) : Pgx.TypeRef := {
   key := { schema := "pg_catalog", name, kind := .base }
 }
+
+/-- Replay visibility for the symbolic types retained by the probe. Every
+unqualified cast was already resolved against the full live catalog. -/
+def Options.forDatabase (db : Pgx.DatabaseIR) : Options := Id.run do
+  let path := db.session.searchPath
+  let path := if path.contains "pg_catalog" then path else #["pg_catalog"] ++ path
+  let builtins := #["bool", "int2", "int4", "int8", "numeric", "text", "varchar", "bpchar"]
+  let keys := builtins.map (fun name => (builtinRef name).key) ++
+    db.enums.map (·.key) ++ db.domains.map (·.key)
+  let mut visible : Array Pgx.TypeKey := #[]
+  for schema in path do
+    for key in keys do
+      if key.schema == schema && !visible.any (fun other => other.name == key.name) then
+        visible := visible.push key
+  return { visibleTypes := some visible }
 
 private def builtinScalar (name : String) (base : ScalarKind) : ScalarType := {
   declared := builtinRef name
@@ -624,18 +643,15 @@ private partial def resolveScalarType (scope : Scope) (offset : Nat) (ref : Pgx.
   | _ => throw (diagnostic .unsupportedType offset
       s!"type {ref.key.display} is outside the local scalar subset")
 
-private def aliasTypeName (parts : Array String) : Array String :=
-  if parts.size != 1 then parts else
-  match parts[0]! with
-  | "boolean" => #["pg_catalog", "bool"]
-  | "smallint" => #["pg_catalog", "int2"]
-  | "integer" | "int" => #["pg_catalog", "int4"]
-  | "bigint" => #["pg_catalog", "int8"]
-  | "decimal" => #["pg_catalog", "numeric"]
-  | "varchar" => #["pg_catalog", "varchar"]
-  | "text" | "bool" | "int2" | "int4" | "int8" | "numeric" | "bpchar" =>
-      #["pg_catalog", parts[0]!]
-  | _ => parts
+private def aliasTypeName (parts : Array SourceSyntax.TypePart) : Array String :=
+  match parts.toList with
+  | [⟨"boolean", false⟩] => #["pg_catalog", "bool"]
+  | [⟨"smallint", false⟩] => #["pg_catalog", "int2"]
+  | [⟨"integer", false⟩] | [⟨"int", false⟩] => #["pg_catalog", "int4"]
+  | [⟨"bigint", false⟩] => #["pg_catalog", "int8"]
+  | [⟨"decimal", false⟩] | [⟨"numeric", false⟩] => #["pg_catalog", "numeric"]
+  | [⟨"varchar", false⟩] => #["pg_catalog", "varchar"]
+  | _ => parts.map (·.value)
 
 private def resolveTypeSyntax (scope : Scope) (typeSyntax : TypeSyntax) :
     Except Diagnostic ScalarType := do
@@ -658,8 +674,18 @@ private def resolveTypeSyntax (scope : Scope) (typeSyntax : TypeSyntax) :
           value.key.schema == schema && value.key.name == name) |>.map (·.key))
     else if parts.size == 1 then
       let name := parts[0]!
-      (scope.enums.filter (fun value => value.key.name == name) |>.map (·.key)) ++
-        (scope.domains.filter (fun value => value.key.name == name) |>.map (·.key))
+      if let some visible := scope.visibleTypes then
+        visible.filter (·.name == name)
+      else
+        -- Ordinary catalog names can collide with visible user types. Without
+        -- a resolved search path, require an unambiguous target.
+        let builtin : Array Pgx.TypeKey :=
+          if typeSyntax.parts == #[⟨name, false⟩] &&
+              ["text", "bool", "int2", "int4", "int8", "bpchar"].contains name then
+            #[{ schema := "pg_catalog", name, kind := .base }]
+          else #[]
+        builtin ++ (scope.enums.filter (fun value => value.key.name == name) |>.map (·.key)) ++
+          (scope.domains.filter (fun value => value.key.name == name) |>.map (·.key))
     else #[]
   if candidates.isEmpty then
     throw (diagnostic .unsupportedType typeSyntax.offset
@@ -694,7 +720,7 @@ private def constrainedTargetDomain? (scope : Scope)
     (target : ScalarType) : Option Pgx.DomainIR := Id.run do
   for key in target.domains do
     if let some domain := scope.domains.find? (fun domain => domain.key == key) then
-      if domain.notNull || !domain.localConstraints.isEmpty || domain.base.typmod.isSome then
+      if domain.notNull || domain.hasChecks || domain.base.typmod.isSome then
         return some domain
   return none
 
@@ -709,11 +735,11 @@ private def ensureExplicitDomainCastPreserving (scope : Scope) (offset : Nat)
   | some domain =>
       let validation :=
         if domain.base.typmod.isSome &&
-            (domain.notNull || !domain.localConstraints.isEmpty) then
+            (domain.notNull || domain.hasChecks) then
           "domain constraints and a base type modifier"
         else if domain.base.typmod.isSome then
           "a base type modifier"
-        else if domain.notNull && !domain.localConstraints.isEmpty then
+        else if domain.notNull && domain.hasChecks then
           "NOT NULL and CHECK constraints"
         else if domain.notNull then
           "a NOT NULL constraint"
@@ -1205,6 +1231,7 @@ def parseTableCheckCertified (relation : Pgx.RelationIR) (enums : Array Pgx.Enum
     relation := some relation.key
     enums
     domains
+    visibleTypes := options.visibleTypes
     deterministicTextEquality := options.deterministicTextEquality
   } source
 
@@ -1217,6 +1244,7 @@ def parseDomainCheckCertified (domain : Pgx.DomainIR) (enums : Array Pgx.EnumIR)
     domainValue := some { key := domain.key }
     enums
     domains
+    visibleTypes := options.visibleTypes
     deterministicTextEquality := options.deterministicTextEquality
   } source
 
@@ -1268,6 +1296,9 @@ structure EmissionSource (context : SourceMeaning.Context) (source : String) whe
   translation : SourceMeaning.Translation context source checked.parsed.validated
     checked.parsed.expression
 
+def EmissionSource.context {context : SourceMeaning.Context} {source : String}
+    (_ : EmissionSource context source) : SourceMeaning.Context := context
+
 /-- Every admitted emission carries a recognized original source tree and an
 independently elaborated SQL denotation identical to the actual typed IR. -/
 theorem EmissionSource.source_contract (context : SourceMeaning.Context) (source : String)
@@ -1292,15 +1323,19 @@ def ParsedSource.forEmission (context : SourceMeaning.Context) {source : String}
 def parseTableCheckForEmission (relation : Pgx.RelationIR) (enums : Array Pgx.EnumIR)
     (domains : Array Pgx.DomainIR) (source : String) (options : Options := {}) :
     Except Diagnostic (EmissionSource
-      (SourceMeaning.Context.forTable relation enums domains options.deterministicTextEquality) source) := do
+      (SourceMeaning.Context.forTable relation enums domains options.deterministicTextEquality
+        options.visibleTypes) source) := do
   let checked ← parseTableCheckCertified relation enums domains source options
-  checked.forEmission (.forTable relation enums domains options.deterministicTextEquality)
+  checked.forEmission (.forTable relation enums domains options.deterministicTextEquality
+    options.visibleTypes)
 
 def parseDomainCheckForEmission (domain : Pgx.DomainIR) (enums : Array Pgx.EnumIR)
     (domains : Array Pgx.DomainIR) (source : String) (options : Options := {}) :
     Except Diagnostic (EmissionSource
-      (SourceMeaning.Context.forDomain domain enums domains options.deterministicTextEquality) source) := do
+      (SourceMeaning.Context.forDomain domain enums domains options.deterministicTextEquality
+        options.visibleTypes) source) := do
   let checked ← parseDomainCheckCertified domain enums domains source options
-  checked.forEmission (.forDomain domain enums domains options.deterministicTextEquality)
+  checked.forEmission (.forDomain domain enums domains options.deterministicTextEquality
+    options.visibleTypes)
 
 end Pgx.Codegen.ConstraintParser

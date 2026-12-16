@@ -194,7 +194,8 @@ def decodeArrayText (decodeElement : String → Except String α) (source : Stri
 
 /-- Encode one-dimensional array text.  Every non-NULL element is quoted, so
 literal `NULL`, delimiters, braces, whitespace, quotes, and backslashes all
-round-trip without depending on subtype-specific lexical rules. -/
+round-trip without depending on subtype-specific lexical rules. SQL NULL
+elements require `array_nulls = on`, which session attachment verifies. -/
 def encodeArrayText (encodeElement : α → Except String String) (values : PgArray α) :
     Except String String := do
   let encoded ← values.mapIdxM fun index value =>
@@ -239,7 +240,9 @@ private def scanRangeText (source : String) (lowerInclusive : Bool) :
             tokenStarted := true }
           rest
       else if state.inQuotes then
-        if c == '\\' then
+        -- PostgreSQL doubles delimiters in a quoted bound. Consume the
+        -- second quote as a literal, just like a backslash escape.
+        if c == '\\' || (c == '"' && rest.head? == some '"') then
           scanRangeText source lowerInclusive { state with escaped := true } rest
         else if c == '"' then
           scanRangeText source lowerInclusive { state with inQuotes := false } rest
@@ -271,7 +274,7 @@ private def scanRangeText (source : String) (lowerInclusive : Bool) :
                 .ok { lower, upper, lowerInclusive, upperInclusive }
             else
               .error s!"range: trailing characters in {source}"
-      else if c == '[' || c == '(' || c == '{' || c == '}' then
+      else if c == '[' || c == '(' then
         .error s!"range: unquoted delimiter in a bound in {source}"
       else if c == '"' then
         if state.tokenStarted then
@@ -396,7 +399,7 @@ private def scanMultirangeText (source : String) : MultirangeTextScan → List C
             rest
         else
           .error s!"multirange: quote outside a range in {source}"
-      else if c == '{' then
+      else if c == '{' && !state.inRange then
         .error s!"multirange: nested braces are unsupported in {source}"
       else if c == '[' || c == '(' then
         if state.inRange || !(Pg.trimAsciiChars state.buffer.reverse).isEmpty then
@@ -425,10 +428,8 @@ private def scanMultirangeText (source : String) : MultirangeTextScan → List C
                   buffer := []
                   afterComma := true }
                 rest
-      else if c == '}' then
-        if state.inRange then
-          .error s!"multirange: unterminated range in {source}"
-        else if (Pg.trimAsciiChars state.buffer.reverse).isEmpty then
+      else if c == '}' && !state.inRange then
+        if (Pg.trimAsciiChars state.buffer.reverse).isEmpty then
           if state.ranges.isEmpty && !state.afterComma then
             scanMultirangeText source { state with closed := true } rest
           else

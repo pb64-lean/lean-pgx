@@ -108,6 +108,7 @@ structure StaticDomainCheckDesc where
   validated : Bool
   functionDependency : Bool := false
   operatorDependency : Bool := false
+  typeDependencies : Array Pgx.TypeKey := #[]
   deriving Repr, BEq, DecidableEq, Inhabited
 
 structure StaticTypeDesc where
@@ -410,15 +411,17 @@ abbrev TypeResolver := Pgx.TypeKey → Except Error ResolvedType
 
 /-- A codec whose symbolic descriptor has been attached to a live catalog.
 The resolver is explicit because generated container and domain codecs must
-resolve their component types without retaining a connection-specific OID. -/
-structure ResolvedCodec (α : Type) where
+resolve their component types without retaining a connection-specific OID.
+A container may decode to a wider type because a result can contain domain
+NULLs that PostgreSQL would reject when converting a fresh parameter. -/
+structure ResolvedCodec (α : Type) (β : Type := α) where
   expected : StaticTypeDesc
   encode : TypeResolver → ResolvedType → α → Except Error EncodedValue
-  decode : TypeResolver → ResolvedType → UInt16 → Option ByteArray → Except Error α
+  decode : TypeResolver → ResolvedType → UInt16 → Option ByteArray → Except Error β
 
 namespace ResolvedCodec
 
-def option (codec : ResolvedCodec α) : ResolvedCodec (Option α) where
+def option (codec : ResolvedCodec α β) : ResolvedCodec (Option α) (Option β) where
   expected := codec.expected
   encode resolve resolved
     | none => pure { format := 0, value := none }
@@ -427,12 +430,12 @@ def option (codec : ResolvedCodec α) : ResolvedCodec (Option α) where
     | none => pure none
     | some bytes => some <$> codec.decode resolve resolved format (some bytes)
 
-private def checkDescriptor (codec : ResolvedCodec α) (resolved : ResolvedType) :
+private def checkDescriptor (codec : ResolvedCodec α β) (resolved : ResolvedType) :
     Except Error Unit := do
   unless resolved.expected == codec.expected do
     throw (.schemaDrift s!"codec does not describe {resolved.expected.key}")
 
-private def checkedResolved (codec : ResolvedCodec α) (resolve : TypeResolver)
+private def checkedResolved (codec : ResolvedCodec α β) (resolve : TypeResolver)
     (ty : Pgx.TypeRef) : Except Error ResolvedType := do
   let resolved ← resolve ty.key
   codec.checkDescriptor resolved
@@ -441,7 +444,7 @@ private def checkedResolved (codec : ResolvedCodec α) (resolve : TypeResolver)
 /-- Render a non-NULL value through a resolved codec for embedding in a
 container's text representation.  A binary-only extension codec is rejected
 instead of having its bytes reinterpreted as text. -/
-def encodeText (codec : ResolvedCodec α) (resolve : TypeResolver)
+def encodeText (codec : ResolvedCodec α β) (resolve : TypeResolver)
     (ty : Pgx.TypeRef) (value : α) : Except Error String := do
   let resolved ← checkedResolved codec resolve ty
   let encoded ← codec.encode resolve resolved value
@@ -454,15 +457,15 @@ def encodeText (codec : ResolvedCodec α) (resolve : TypeResolver)
   pure text
 
 /-- Decode a non-NULL text component through a resolved codec. -/
-def decodeText (codec : ResolvedCodec α) (resolve : TypeResolver)
-    (ty : Pgx.TypeRef) (value : String) : Except Error α := do
+def decodeText (codec : ResolvedCodec α β) (resolve : TypeResolver)
+    (ty : Pgx.TypeRef) (value : String) : Except Error β := do
   let resolved ← checkedResolved codec resolve ty
   codec.decode resolve resolved 0 (some value.toUTF8)
 
 /-- Decode a non-NULL binary component through a resolved codec after
 checking the OID supplied by its enclosing binary value. -/
-def decodeBinary (codec : ResolvedCodec α) (resolve : TypeResolver)
-    (ty : Pgx.TypeRef) (actualOid : UInt32) (value : ByteArray) : Except Error α := do
+def decodeBinary (codec : ResolvedCodec α β) (resolve : TypeResolver)
+    (ty : Pgx.TypeRef) (actualOid : UInt32) (value : ByteArray) : Except Error β := do
   let resolved ← checkedResolved codec resolve ty
   unless actualOid == resolved.oid do
     throw (.decode s!"component OID mismatch for {ty.key}: expected \
@@ -564,13 +567,13 @@ def decodeBuiltin [Pg.PgDecode α] (catalog : ResolvedCatalog db)
   | .ok decoded => pure decoded
   | .error message => throw (.decode message)
 
-def encodeResolved (codec : ResolvedCodec α) (catalog : ResolvedCatalog db)
+def encodeResolved (codec : ResolvedCodec α β) (catalog : ResolvedCatalog db)
     (ty : Pgx.TypeRef) (value : α) : Except Error EncodedValue := do
   let resolved ← codec.checkedResolved catalog.resolveType ty
   codec.encode catalog.resolveType resolved value
 
-def decodeResolved (codec : ResolvedCodec α) (catalog : ResolvedCatalog db)
-    (ty : Pgx.TypeRef) (format : UInt16) (value : Option ByteArray) : Except Error α := do
+def decodeResolved (codec : ResolvedCodec α β) (catalog : ResolvedCatalog db)
+    (ty : Pgx.TypeRef) (format : UInt16) (value : Option ByteArray) : Except Error β := do
   let resolved ← codec.checkedResolved catalog.resolveType ty
   codec.decode catalog.resolveType resolved format value
 
@@ -599,9 +602,9 @@ def decodePlannedBuiltin [Pg.PgDecode α] (typeOid : UInt32)
 
 /-- Decode a generated custom-codec result from one materialized cell in an
 otherwise row-owned span representation. -/
-def decodePlannedSpan (codec : ResolvedCodec α) (resolve : TypeResolver)
+def decodePlannedSpan (codec : ResolvedCodec α β) (resolve : TypeResolver)
     (resolved : ResolvedType) (format : UInt16)
-    (row : @& Pg.Protocol.DataRowSpans) (index : Nat) : Except Error α := do
+    (row : @& Pg.Protocol.DataRowSpans) (index : Nat) : Except Error β := do
   codec.checkDescriptor resolved
   let some value := row.cell? index
     | throw (.queryDrift s!"generated decoder is missing result column {index}")
@@ -678,15 +681,15 @@ theorem decodePlannedBuiltinSpanAt_eq_decodePlannedBuiltinSpan
 
 /-- The plan checks the spec against the server. The supplied codec must
 also match the resolved parameter descriptor before it can encode. -/
-def encodePlanned (codec : ResolvedCodec α) (resolve : TypeResolver)
+def encodePlanned (codec : ResolvedCodec α β) (resolve : TypeResolver)
     (resolved : ResolvedType) (value : α) : Except Error EncodedValue := do
   codec.checkDescriptor resolved
   codec.encode resolve resolved value
 
 /-- Check the codec against the resolved result descriptor before decoding. -/
-def decodePlanned (codec : ResolvedCodec α) (resolve : TypeResolver)
+def decodePlanned (codec : ResolvedCodec α β) (resolve : TypeResolver)
     (resolved : ResolvedType) (format : UInt16) (value : Option ByteArray) :
-    Except Error α := do
+    Except Error β := do
   codec.checkDescriptor resolved
   codec.decode resolve resolved format value
 

@@ -49,16 +49,10 @@ private def typed! (context : String) (result : Except Pgx.Typed.Error α) : Asy
   | .ok value => pure value
   | .error error => fail s!"{context}: {error}"
 
-private def replayMigrations (conn : Pg.Connection) (paths : Array String) :
-    Async Unit := do
-  for path in paths do
-    let sql ← IO.FS.readFile path
-    let _ ← pg! s!"apply migration {path}" (← conn.exec sql)
-
 private def runQuickstart (options : Options) : Async Unit := do
   let config ← Pgx.Cli.readConfig options.url
   withConnection config fun raw => do
-    replayMigrations raw options.migrations
+    if let .error error ← Pgx.Cli.replayMigrations raw options.migrations then fail error
     let _ ← pg! "insert example user" (← raw.exec
       "INSERT INTO app.users (email, display_name) VALUES ('ada@example.com', 'Ada')")
     let checked ← typed! "attach generated contract" (← QuickstartDb.attach raw)

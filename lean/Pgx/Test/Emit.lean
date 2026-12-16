@@ -658,7 +658,35 @@ private def isError (result : Except CodegenError GeneratedSources) : Bool :=
   | .error _ => true
   | .ok _ => false
 
+private def domainNullTests : IO Unit := do
+  -- UNKNOWN AND TRUE passes CHECK. UNKNOWN AND FALSE does not.
+  for (source, rejects) in #[("CHECK (VALUE > 0 AND 1 < 2)", false),
+      ("CHECK (VALUE > 0 AND 2 < 1)", true),
+      ("CHECK (NOT (VALUE > 0 OR 2 < 1))", false)] do
+    let domain : DomainIR := {
+      key := { schema := "app", name := "d", kind := .domain }
+      base := int4
+      notNull := false
+    }
+    let parsed ← IO.ofExcept (ConstraintParser.parseDomainCheck domain #[] #[domain] source)
+    let db := { fixture with
+      domains := fixture.domains.push { domain with
+        constraints := #[source]
+        localConstraints := #[{ name := "check_d", source, expression := parsed.expression }] }
+      arrays := #[{
+        key := { schema := "app", name := "_d", kind := .array }
+        element := ref domain.key
+      }]
+      composites := #[{ key := packetKey, fields := #[
+        { name := "item", ordinal := 1, ty := ref domain.key }] }]
+    }
+    let sources ← IO.ofExcept (emitDatabase "Test" db)
+    assert! sources.types.contents.contains "arrayElementsNotNull value" == rejects
+    assert! sources.types.contents.contains "SqlTruth.isNotNull value.item" == rejects
+    assert! sources.types.contents.contains "ResolvedCodec Value Decoded" == rejects
+
 private def generatedTypeTests : IO Unit := do
+  domainNullTests
   let sources ← match emitDatabase "type_shape_db" generatedTypeFixture with
     | .ok value => pure value
     | .error error => throw (IO.userError (toString error))
@@ -683,7 +711,7 @@ private def generatedTypeTests : IO Unit := do
     "statuses : Option (TypeShapeDb.Types.AppStatusList)"
   assert! sources.types.contents.contains "score : Option (TypeShapeDb.Types.AppScoreRange)"
   assert! sources.types.contents.contains "title : Option (String)"
-  assert! sources.types.contents.contains "observedAt : Option (Std.Time.PlainTime)"
+  assert! sources.types.contents.contains "observedAt : Option (Pg.PgTime)"
   assert! sources.types.contents.contains
     "tags : Option (TypeShapeDb.Types.PgCatalogVarchar)"
   assert! sources.types.contents.contains
@@ -700,12 +728,13 @@ private def generatedTypeTests : IO Unit := do
   assert! sources.types.contents.contains
     "SqlTruth.isNotNull value.email"
   assert! sources.types.contents.contains "match value.val.statuses with"
+  assert! sources.types.contents.contains "match Decoded.validate decoded with"
   assert! sources.types.contents.contains "match validate decoded with"
   assert! sources.types.contents.contains "compositeFields := #["
   assert! sources.types.contents.contains "Pgx.Typed.renderCompositeText"
   assert! sources.types.contents.contains "Pgx.Typed.parseCompositeTextArity 7"
   assert! sources.types.contents.contains
-    "abbrev Data := Pgx.Typed.PgRange (Std.Time.PlainTime)"
+    "abbrev Data := Pgx.Typed.PgRange (Pg.PgTime)"
   assert! sources.types.contents.contains
     "evaluateRangeBounds (fun item => Pgx.Constraint.evaluateTimeTypmod (none)"
   assert! sources.types.contents.contains "rangeMultirange := some ("
@@ -718,7 +747,7 @@ private def generatedTypeTests : IO Unit := do
   assert! sources.types.contents.contains "name := \"time_subtype_diff\""
   assert! sources.types.contents.contains "Pgx.Typed.decodeRangeBinary subtype.oid"
   assert! sources.types.contents.contains
-    "abbrev Data := Pgx.Typed.PgMultirange (Std.Time.PlainTime)"
+    "abbrev Data := Pgx.Typed.PgMultirange (Pg.PgTime)"
   assert! sources.types.contents.contains
     "evaluateMultirangeBounds (fun item => Pgx.Constraint.evaluateTimeTypmod (none)"
   assert! sources.types.contents.contains "multirangeRange := some ("
@@ -752,6 +781,19 @@ def main : IO UInt32 := do
   -- Identifier golden: keywords, punctuation, Unicode, and scoped collisions.
   assert! upperCamel "9 bad/name" == "n9U32BadU47Name"
   assert! lowerCamel "match" == "match_value"
+  for keyword in #["prefix", "infix", "infixl", "infixr", "postfix",
+      "notation", "macro", "syntax", "forall", "mut", "return", "exists"] do
+    assert! lowerCamel keyword == keyword ++ "_value"
+  for (source, stem) in #[("type", "Type"), ("sort", "Sort"), ("prop", "Prop"),
+      ("state_ref_t", "StateRefT")] do
+    assert! upperCamel source == stem ++ "_value"
+    assert! queryModuleStem stem == stem
+    assert! isError (emitDatabase stem fixture)
+    let qualified ← IO.ofExcept (emitDatabase ("Acme." ++ stem) fixture)
+    assert! qualified.modulePrefix == "Acme." ++ stem
+    assert! qualified.root.path == "Acme/" ++ stem ++ ".lean"
+  let nested ← IO.ofExcept (emitDatabase "Type.Sort.Prop.StateRefT" fixture)
+  assert! nested.root.path == "Type/Sort/Prop/StateRefT.lean"
   assert! lowerCamel "βeta" == "u946Eta"
   let (first, scope) := (Scope.mk #["inReview"]).claim "inReview"
   let (second, _) := scope.claim "inReview"
@@ -1079,9 +1121,20 @@ def main : IO UInt32 := do
     match emitDatabase "AppDb" { fixture with queries := #[query] } with
     | .error (.malformedIR "query Empty" "SQL source is empty") => pure ()
     | _ => panic! s!"expected empty SQL rejection: {repr sql}"
+  for sql in #["COPY app.users FROM STDIN", "/* export */ COPY (SELECT 1) TO STDOUT"] do
+    let query : QueryIR := {
+      name := "Copy", sql, sqlHash := "copy", params := #[], columns := #[], cardinality := .execute
+    }
+    match emitDatabase "AppDb" { fixture with queries := #[query] } with
+    | .error (.malformedIR "query Copy" message) => assert! message.contains "client COPY"
+    | _ => panic! s!"expected client COPY rejection: {repr sql}"
   assert! isError (emitDatabase "AppDb" forgedQueryPlan)
   assert! isError (emitDatabase "AppDb" forgedRowPreservedRelation)
   assert! isError (emitDatabase "AppDb" forgedRowPreservedWidening)
+  let localOnly : ConstraintIR := {
+    relation := usersKey, name := "status_nn", kind := .notNull, columns := #["status"], noInherit := true
+  }
+  assert! isError (emitDatabase "AppDb" { fixture with constraints := fixture.constraints.push localOnly })
   assert! isError (emitDatabase "AppDb" forgedRowPreservedWithoutOrigin)
   assert! isError (emitDatabase "AppDb" forgedLogicalWire)
   assert! isError (emitDatabase "AppDb" invalidCharacterTypmod)

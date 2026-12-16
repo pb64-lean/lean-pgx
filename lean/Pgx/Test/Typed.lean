@@ -300,6 +300,8 @@ private def float4Tests : IO Unit := do
     assert! (decode decimal matches .error (.decode _))
 
 private def resolvedCodecTests : IO Unit := do
+  let maxOid := Pg.Protocol.putUInt32 ByteArray.empty 0xffffffff
+  assert! okEq (decodePlannedBuiltin (α := Int) Pg.Oid.oid 1 (some maxOid)) 4294967295
   let binary42 := ByteArray.mk #[0, 0, 0, 42]
   assert! okEq (int4Codec.encodeText resolveTestType int4 42) "42"
   assert! okEq (int4Codec.decodeText resolveTestType int4 "-17") (-17)
@@ -672,6 +674,9 @@ private def relationalMetadataTests : IO Unit := do
     { check with localExpression := none },
     { fk with foreignKeyDeleteSetColumns := #["id", "email"] }
   ]).isOk
+  let target : Pgx.TypeKey := { schema := "app", name := "integer", kind := .domain }
+  assert! isSchemaDrift (validateConstraintMetadata #[{ check with typeDependencies := #[target] }]
+    #[{ check with typeDependencies := #[{ target with schema := "public" }] }])
   assert! isSchemaDrift (validateConstraintMetadata #[fk]
     #[{ fk with validated := false }])
   assert! isError (validateConstraintMetadata #[fk]
@@ -703,10 +708,10 @@ private def relationalMetadataTests : IO Unit := do
   let pg18 := relationalConstraintCatalogSql 18
   assert! !pg17.contains "con.conenforced"
   assert! !pg17.contains "con.conperiod"
-  assert! !pg17.contains "'n'"
+  assert! pg17.contains "con.contype IN ('c', 'p', 'u', 'f', 'x')"
   assert! pg18.contains "con.conenforced"
   assert! pg18.contains "con.conperiod"
-  assert! pg18.contains "'n'"
+  assert! pg18.contains "con.contype IN ('c', 'n', 'p', 'u', 'f', 'x')"
   assert! (relationalConstraintColumnSql 17).contains "WITH ORDINALITY"
   assert! relationalConstraintDeleteSetColumnSql.contains "confdelsetcols"
   assert! relationalConstraintOperatorSql.contains "conpfeqop"
@@ -745,6 +750,7 @@ private def typeObservationTests : IO Unit := do
   for changed in #[
       { positive with definition := "CHECK (VALUE >= 0)" },
       { positive with validated := false },
+      { positive with typeDependencies := #[int4.key] },
       { positive with functionDependency := true },
       { positive with operatorDependency := true }] do
     assert! isSchemaDrift

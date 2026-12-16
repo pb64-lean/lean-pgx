@@ -1,0 +1,1 @@
+DELETE FROM app.t AS new RETURNING id;
