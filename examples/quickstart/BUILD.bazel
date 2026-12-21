@@ -69,3 +69,32 @@ pg_live_test(
     runner = ":probe_prefix",
     url_stdin = True,
 )
+
+lean_binary(
+    name = "checked_pool_test_bin",
+    testonly = True,
+    srcs = ["CheckedPoolTest.lean"],
+    deps = [
+        ":quickstart_db",
+        "//lean/Pgx:cli",
+        "//lean/Pgx/Typed:checked_pool",
+        "@pg_lean//:pg_lean",
+    ],
+)
+
+pg_live_test(
+    name = "checked_pool_test",
+    size = "medium",
+    database = ":quickstart_db",
+    runner = ":checked_pool_test_bin",
+    url_stdin = True,
+)
+
+pg_live_test(
+    name = "checked_pool_test_pg17",
+    size = "medium",
+    database = ":quickstart_db",
+    major = 17,
+    runner = ":checked_pool_test_bin",
+    url_stdin = True,
+)

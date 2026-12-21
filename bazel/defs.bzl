@@ -321,8 +321,9 @@ PGX_BRIDGE_READY=""
 PGX_ATTEMPT=0
 while [ "$PGX_ATTEMPT" -lt 25 ]; do
   PGX_PORT=$((20000 + (($$ * 1103 + PGX_ATTEMPT * 997 + RANDOM) % 30000)))
+  # Eager pools can open a burst of sessions before the bridge accepts them.
   "$SOCAT" \
-    "TCP4-LISTEN:$PGX_PORT,bind=127.0.0.1,reuseaddr,nodelay,fork" \
+    "TCP4-LISTEN:$PGX_PORT,bind=127.0.0.1,reuseaddr,nodelay,backlog=4096,fork" \
     "UNIX-CONNECT:$PGX_SOCKET/.s.PGSQL.$PGX_DB_PORT" \
     >>"$PGX_SOCAT_LOG" 2>&1 &
   PGX_SOCAT_PID=$!

@@ -113,3 +113,11 @@ lean_library(
     strip_module_prefix = "lean",
     visibility = ["//lean:internal"],
 )
+
+lean_library(
+    name = "checked_pool",
+    srcs = ["CheckedPool.lean"],
+    deps = [":catalog", "@pg_lean//:pg_lean"],
+    strip_module_prefix = "lean",
+    visibility = ["//visibility:public"],
+)

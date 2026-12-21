@@ -151,6 +151,12 @@ every query. Its cache owns the prepared statement names on that session.
 Keep session settings, prepared statements, and the checked schema intact.
 Avoid creating temporary objects that could shadow checked relations.
 
+For bounded concurrent reuse and automatic replacement of unusable sessions,
+import `Pgx.Typed.CheckedPool` and depend on
+`@lean-pgx//lean/Pgx/Typed:checked_pool`. The
+[checked pool reference](docs/reference/checked-pool.md) covers eager startup,
+FIFO admission, cancellation, session ownership, pipelining, and graceful drain.
+
 ## Trust boundary
 
 Lean checks generated validator proofs relative to the generated predicates
@@ -169,6 +175,7 @@ logical state. Details are in [Assurance and trust](docs/assurance-and-trust.md)
 - [Bazel rule reference](docs/reference/bazel-rules.md)
 - [Query manifest reference](docs/reference/manifest.md)
 - [Generated API reference](docs/reference/generated-api.md)
+- [Checked connection pool](docs/reference/checked-pool.md)
 - [Runtime errors](docs/reference/runtime-errors.md)
 - [Design decisions](docs/design/0001-server-authoritative-codegen.md)
 - [Roadmap](ROADMAP.md)
