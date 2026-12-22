@@ -35,6 +35,8 @@ structure QueryInput where
   sql : String
   cardinality : Pgx.Cardinality
   parameters : Array ParameterInput := #[]
+  /-- Only for consumers requesting a positional, manifest-free snapshot. -/
+  inferParameters : Bool := false
   deriving Repr, BEq, Inhabited
 
 /-- Manifest-neutral provenance for a reusable extension codec package.
@@ -348,6 +350,8 @@ def configureSession (conn : Pg.Connection) (session : Pgx.SessionContract) :
   | .error error => pure (.error (.catalog (toString error)))
 
 private def validateParameterInput (query : QueryInput) : Except Error Unit := do
+  if query.inferParameters && !query.parameters.isEmpty then
+    throw (.invalidQuery query.name "cannot infer parameters alongside explicit parameter declarations")
   let ordered := query.parameters.toList.mergeSort
     (fun left right => left.position < right.position) |>.toArray
   let mut names : Array String := #[]
@@ -621,8 +625,7 @@ private def loadServerMajor (conn : Pg.Connection) : Async (Except Error Nat) :=
     | .error error => pure (.error error)
     | .ok version => pure (.ok (version / 10000))
 
-private def loadSchemas (conn : Pg.Connection) (wanted : Array String) :
-    Async (Except Error (Array Pgx.SchemaIR)) := do
+private def schemaNames (conn : Pg.Connection) : Async (Except Error (Array String)) := do
   match ← queryOne conn "read pg_namespace"
       "SELECT nspname FROM pg_catalog.pg_namespace ORDER BY nspname" with
   | .error error => pure (.error error)
@@ -631,11 +634,24 @@ private def loadSchemas (conn : Pg.Connection) (wanted : Array String) :
     for row in rows.rows do
       match cell "read pg_namespace" row 0 with
       | .error error => return .error error
-      | .ok name => if wanted.contains name then found := found.push name
-    for name in wanted do
-      unless found.contains name do
-        return .error (.catalog s!"configured schema {name} does not exist")
-    pure (.ok (found.map fun name => ({ name } : Pgx.SchemaIR)))
+      | .ok name => found := found.push name
+    pure (.ok found)
+
+/-- User schemas of the migrated scratch database, for snapshot consumers
+whose SQL always uses qualified object names. -/
+def discoverSchemas (conn : Pg.Connection) : Async (Except Error (Array String)) := do
+  pure ((← schemaNames conn).map (·.filter fun name =>
+    !name.startsWith "pg_" && name != "information_schema"))
+
+private def loadSchemas (conn : Pg.Connection) (wanted : Array String) :
+    Async (Except Error (Array Pgx.SchemaIR)) := do
+  let names ← match ← schemaNames conn with
+    | .ok value => pure value
+    | .error error => return .error error
+  for name in wanted do
+    unless names.contains name do
+      return .error (.catalog s!"configured schema {name} does not exist")
+  pure (.ok ((names.filter wanted.contains).map fun name => ({ name } : Pgx.SchemaIR)))
 
 private def typeCatalogSql : String :=
   "SELECT t.oid::text, ns.nspname, t.typname, " ++ kindSql "t" ++
@@ -2174,7 +2190,11 @@ private def statementName (query : QueryInput) : String :=
 private def analyzePrepared (conn : Pg.Connection) (config : Config)
     (snapshot : CatalogSnapshot) (query : QueryInput) (statement : Pg.Statement) :
     Async (Except Error Pgx.QueryIR) := do
-  let metadata := orderedParameters query
+  let metadata := if query.inferParameters then
+      statement.paramTypes.mapIdx fun i _ => ({
+        position := i + 1, name := s!"arg{i + 1}", nullable := false
+      } : ParameterInput)
+    else orderedParameters query
   unless metadata.size == statement.paramTypes.size do
     return .error (.invalidQuery query.name
       s!"manifest declares {metadata.size} parameters but PostgreSQL inferred \

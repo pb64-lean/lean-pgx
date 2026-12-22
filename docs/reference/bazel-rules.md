@@ -9,6 +9,8 @@ load(
     "pg_compat_test",
     "pg_live_test",
     "pg_query_set",
+    "pg_schema_snapshot",
+    "postgres_toolchain",
 )
 ```
 
@@ -28,7 +30,7 @@ pg_query_set(
 | --- | --- | --- |
 | `name` | yes | Target name. |
 | `srcs` | yes | Nonempty list of `.sql` files. Each basename must be unique and produce a unique Lean module name. |
-| `manifest` | yes | One `.json` query manifest. |
+| `manifest` | for `lean_pg_library` | One `.json` query manifest. Positional snapshots can omit it. |
 | `visibility` | no | Normal Bazel visibility. |
 | `**kwargs` | no | Additional attributes accepted by the underlying rule. |
 
@@ -40,6 +42,50 @@ non-alphanumeric character starts a new word. `get_user.sql` becomes
 The rule returns the query sources, manifest, and derived names through
 `PgQuerySetInfo`. Most consumers pass the target directly to
 `lean_pg_library`.
+
+## `pg_schema_snapshot`
+
+Use this rule as input to another code generator. It replays migrations in
+the same isolated PostgreSQL environment as `lean_pg_library`, analyzes each
+statement, and emits the normalized IR and hashes. It skips emitting and
+compiling the Lean client.
+
+```starlark
+pg_query_set(name = "literal", srcs = ["queries/get_user.sql"])
+
+pg_schema_snapshot(
+    name = "snapshot",
+    migrations = ["migrations/0001_users.sql"],
+    queries = ":literal",
+    catalog_query = "catalog.sql",
+)
+```
+
+Without a manifest each query returns `many` rows and its required positional
+parameters are named `arg1`, `arg2`, and so on. With a manifest, the standard
+name, arity, cardinality and server-major checks apply. Pass `schemas` to
+select the included schemas and search path. Omitting it discovers all user
+schemas and sets the search path to `pg_catalog`, so qualify relation names.
+`major` defaults to 18. `server_majors` defaults to `[17, 18]`. A `postgres`
+override must match the requested major.
+
+For a separate test harness, `postgres_toolchain(17)` or
+`postgres_toolchain(18)` returns the label of the corresponding pinned
+PostgreSQL distribution. Use this label in a rule's `data` or tools. The
+repository mapping belongs to lean-pgx, so the root module need not import
+the Nix extension again.
+
+Load `PgSchemaSnapshotInfo` from the same file. Its fields are `major`,
+`schema_ir`, `contract_hash`, `compatibility_hash` and `catalog`. Each file
+also has a matching output group. `catalog` is absent (`None`) unless
+`catalog_query` names a separate SQL file. This single statement **executes**
+in a read-only transaction after the probe. Its output is a JSON array of
+rows of UTF-8 strings or nulls. Use an explicit order and stable catalog
+identifiers. This additional observation is separate from the IR fingerprints.
+
+Lean tools can depend on `@lean-pgx//lean/Pgx/IR:json`, import
+`Pgx.IR.Json`, and use `Pgx.DatabaseIR.parseSnapshot` to decode the checked
+snapshot with version validation.
 
 ## `lean_pg_library`
 

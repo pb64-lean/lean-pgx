@@ -5,6 +5,7 @@ load(
     "lean_pg_library",
     "pg_live_test",
     "pg_query_set",
+    "pg_schema_snapshot",
 )
 load("@rules_lean//lean:defs.bzl", "lean_binary")
 
@@ -14,6 +15,41 @@ pg_query_set(
     name = "queries",
     srcs = ["queries/get_user.sql"],
     manifest = "queries/queries.json",
+)
+
+pg_query_set(
+    name = "positional_queries",
+    srcs = ["queries/get_user.sql"],
+)
+
+pg_schema_snapshot(
+    name = "positional",
+    catalog_query = "catalog.sql",
+    migrations = ["migrations/0001_users.sql"],
+    queries = ":positional_queries",
+)
+
+pg_schema_snapshot(
+    name = "declared",
+    migrations = ["migrations/0001_users.sql"],
+    queries = ":queries",
+    schemas = ["app"],
+)
+
+sh_test(
+    name = "snapshot_test",
+    size = "small",
+    srcs = ["snapshot_test.sh"],
+    args = [
+        "$(locations :positional)",
+        "$(locations :declared)",
+        "$(locations :quickstart_db_gen)",
+    ],
+    data = [
+        ":declared",
+        ":positional",
+        ":quickstart_db_gen",
+    ],
 )
 
 lean_pg_library(

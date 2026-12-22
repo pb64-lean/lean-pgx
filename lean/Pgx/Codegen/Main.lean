@@ -19,6 +19,8 @@ open Std.Async
 
 private structure Options where
   probeOnly : Bool := false
+  catalogQuery : Option String := none
+  catalogOut : Option String := none
   url : Option String := none
   modulePrefix : Option String := none
   canonicalMajor : Option Nat := none
@@ -63,6 +65,9 @@ private def parseArgs : List String → Options → Except String Options
   | "--probe-only" :: rest, options =>
       if options.probeOnly then duplicateOption "--probe-only"
       else parseArgs rest { options with probeOnly := true }
+  | "--catalog-query" :: query :: output :: rest, options => do
+      let path ← setStringOption "--catalog-query" query options.catalogQuery
+      parseArgs rest { options with catalogQuery := path, catalogOut := some output }
   | "--url" :: value :: rest, options => do
       parseArgs rest { options with url := ← setStringOption "--url" value options.url }
   | "--module-prefix" :: value :: rest, options => do
@@ -142,7 +147,10 @@ private def validateOptions (options : Options) : Except String Unit := do
     throw s!"module prefix {repr modulePrefix} normalizes to {repr normalized}; use the normalized spelling in the Bazel target"
   let canonicalMajor ← required "--canonical-major" options.canonicalMajor
   if canonicalMajor == 0 then throw "--canonical-major must be positive"
-  let _ ← required "--manifest" options.manifest
+  unless options.probeOnly do
+    let _ ← required "--manifest" options.manifest
+    if options.schemas.isEmpty then throw "at least one --schema is required"
+    if options.catalogQuery.isSome then throw "--catalog-query requires --probe-only"
   let _ ← required "--ir-out" options.irOut
   let _ ← required "--contract-out" options.contractOut
   let _ ← required "--compatibility-out" options.compatibilityOut
@@ -150,7 +158,6 @@ private def validateOptions (options : Options) : Except String Unit := do
   if hasDuplicates options.serverMajors then throw "--server-major values contain duplicates"
   unless options.serverMajors.contains canonicalMajor do
     throw "--canonical-major must occur in the supported --server-major set"
-  if options.schemas.isEmpty then throw "at least one --schema is required"
   if hasDuplicates options.schemas then throw "--schema values contain duplicates"
   unless options.queryNames.size == options.queryFiles.size do
     throw s!"received {options.queryNames.size} query names but {options.queryFiles.size} query files"
@@ -179,9 +186,14 @@ private structure LoadedInput where
   queries : Array Probe.QueryInput
 
 private def loadInputs (options : Options) : IO (Except String LoadedInput) := do
-  let manifestPath ← match required "--manifest" options.manifest with
-    | .ok value => pure value
-    | .error error => return .error error
+  let some manifestPath := options.manifest
+    | -- Snapshot only. PostgreSQL determines the arity during Parse/Describe.
+      let mut queries := #[]
+      for (name, path) in options.queryNames.zip options.queryFiles do
+        queries := queries.push ({
+          name, sql := ← IO.FS.readFile path, cardinality := .many, inferParameters := true
+        } : Probe.QueryInput)
+      return .ok { queries, manifest := { queries := #[], supportedServerMajors := options.serverMajors } }
   let document ← IO.FS.readFile manifestPath
   let manifest ← match Pgx.Codegen.Manifest.parse document with
     | .ok value => pure value
@@ -213,15 +225,54 @@ private def loadInputs (options : Options) : IO (Except String LoadedInput) := d
     }
   pure (.ok { manifest, queries })
 
+private def writeText (path contents : String) : IO Unit := do
+  let file := System.FilePath.mk path
+  match file.parent with
+  | some parent => IO.FS.createDirAll parent
+  | none => pure ()
+  IO.FS.writeFile file contents
+
+/-- Capture optional backend-specific facts in the same migrated database.
+Only the explicit observer executes. The application's statements are described
+without execution. The connection is closed on return, rolling back the read. -/
+private def observeCatalog (conn : Pg.Connection) (query output : String) :
+    Async (Except String Unit) := do
+  let sql ← IO.FS.readFile query
+  if let .error error := validateSql sql then return .error s!"{query}: {error}"
+  if let .error error ← conn.exec "BEGIN READ ONLY" then return .error (toString error)
+  if let .error error ← conn.prepare "_pgx_catalog" sql #[] then
+    return .error s!"{query}: {error}"
+  let rows ← match ← conn.execute "_pgx_catalog" with
+    | .ok value => pure value
+    | .error error => return .error s!"{query}: {error}"
+  let mut data : Array (Array (Option String)) := #[]
+  for row in rows.rows do
+    let mut cells := #[]
+    for cell in row do
+      match cell with
+      | none => cells := cells.push none
+      | some bytes =>
+        let some value := String.fromUTF8? bytes | return .error s!"{query}: expected UTF-8 text"
+        cells := cells.push (some value)
+    data := data.push cells
+  writeText output ((Lean.toJson data).compress ++ "\n")
+  return .ok ()
+
 private def probe (config : Pg.ConnectConfig) (options : Options) (loaded : LoadedInput) :
     Async (Except String Pgx.DatabaseIR) :=
   Pgx.Cli.withConnection config fun conn => do
     match ← Pgx.Cli.replayMigrations conn options.migrations with
     | .error error => pure (.error error)
     | .ok () =>
+      let schemas ← if options.schemas.isEmpty then
+          match ← Probe.discoverSchemas conn with
+          | .ok value => pure value
+          | .error error => return .error (toString error)
+        else pure options.schemas
+      let searchPath := if options.schemas.isEmpty then #["pg_catalog"] else schemas
       let probeConfig : Probe.Config := {
-        schemas := options.schemas
-        session := { searchPath := options.schemas }
+        schemas
+        session := { searchPath }
         queries := loaded.queries
         supportedServerMajors := options.serverMajors
         requiredExtensions := loaded.manifest.requiredExtensionNames
@@ -233,15 +284,11 @@ private def probe (config : Pg.ConnectConfig) (options : Options) (loaded : Load
         } : Probe.ExtensionCodecPackageInput)
       }
       match ← Probe.probeDatabase conn probeConfig with
-      | .ok database => pure (.ok database)
+      | .ok database =>
+        if let (some query, some output) := (options.catalogQuery, options.catalogOut) then
+          if let .error error ← observeCatalog conn query output then return .error error
+        pure (.ok database)
       | .error error => pure (.error (toString error))
-
-private def writeText (path contents : String) : IO Unit := do
-  let file := System.FilePath.mk path
-  match file.parent with
-  | some parent => IO.FS.createDirAll parent
-  | none => pure ()
-  IO.FS.writeFile file contents
 
 private def writeOutputs (options : Options) (database : Pgx.DatabaseIR)
     (sources : GeneratedSources) : IO (Except String Unit) := do

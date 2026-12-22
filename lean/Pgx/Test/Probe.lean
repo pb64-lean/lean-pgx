@@ -260,6 +260,20 @@ private def checkReturning : IO Unit := do
     .outerJoin
   assert! (analyzeQueryPlanJson (insertPlan.replace "Insert" "Merge")).outerJoins == .uncertain
 
+private def testParameterInputs : IO Unit := do
+  let sparse := validConfig.queries.map fun query => {
+    query with parameters := #[
+      { position := 1, name := "first", nullable := false },
+      { position := 3, name := "third", nullable := true }
+    ]
+  }
+  assert! isError (validateConfig { validConfig with queries := sparse })
+  assert! isError (validateConfig { validConfig with
+    queries := validConfig.queries.map ({ · with inferParameters := true }) })
+  let inferred := validConfig.queries.map fun query =>
+    { query with parameters := #[], inferParameters := true }
+  assert! (validateConfig { validConfig with queries := inferred }).isOk
+
 def main : IO UInt32 := do
   assert! (validateConfig validConfig).isOk
   assert! (validateConfig packageConfig).isOk
@@ -350,13 +364,7 @@ def main : IO UInt32 := do
   assert! isError (validateConfig {
     validConfig with supportedServerMajors := #[17, 18, 19]
   })
-  let sparse := validConfig.queries.map fun query => {
-    query with parameters := #[
-      { position := 1, name := "first", nullable := false },
-      { position := 3, name := "third", nullable := true }
-    ]
-  }
-  assert! isError (validateConfig { validConfig with queries := sparse })
+  testParameterInputs
   for sql in #[" \n\t", ";", ";; \x0b\x0c;", "-- SELECT 1", "/* SELECT 1 */",
       "; -- comment\r; /* outer /* inner */ still a comment */ ;"] do
     let query : QueryInput := { name := "Empty", sql, cardinality := .execute }

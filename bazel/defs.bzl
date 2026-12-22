@@ -15,7 +15,7 @@ PgQuerySetInfo = provider(
     doc = "Literal SQL query inputs and their declarative manifest.",
     fields = {
         "srcs": "Ordered query source files.",
-        "manifest": "The query manifest file.",
+        "manifest": "The query manifest file, or None for positional snapshots.",
         "lean_names": "Declared output module names derived from filenames.",
     },
 )
@@ -38,10 +38,14 @@ LeanPgGenInfo = provider(
     },
 )
 
-_PgCompatSnapshotInfo = provider(
+PgSchemaSnapshotInfo = provider(
+    doc = "PostgreSQL contract for code generators that consume data without generated Lean sources.",
     fields = {
         "schema_ir": "Canonical snapshot produced by one PostgreSQL major.",
         "major": "PostgreSQL major used for this snapshot.",
+        "catalog": "JSON rows of the optional catalog query, or None.",
+        "contract_hash": "Canonical-major semantic contract fingerprint.",
+        "compatibility_hash": "Major-independent contract fingerprint.",
     },
 )
 
@@ -85,7 +89,7 @@ def _pg_query_set_impl(ctx):
     if not ctx.files.srcs:
         fail("pg_query_set requires at least one literal .sql source")
     return [
-        DefaultInfo(files = depset(ctx.files.srcs + [ctx.file.manifest])),
+        DefaultInfo(files = depset(ctx.files.srcs + ctx.files.manifest)),
         PgQuerySetInfo(
             srcs = ctx.files.srcs,
             manifest = ctx.file.manifest,
@@ -102,18 +106,17 @@ _pg_query_set = rule(
         ),
         "manifest": attr.label(
             allow_single_file = [".json"],
-            mandatory = True,
         ),
     },
 )
 
-def pg_query_set(name, srcs, manifest, visibility = None, **kwargs):
+def pg_query_set(name, srcs, manifest = None, visibility = None, **kwargs):
     """Collects one-statement SQL files and their query manifest.
 
     Args:
       name: Target name.
       srcs: Nonempty list of literal `.sql` source labels.
-      manifest: JSON query-manifest label.
+      manifest: JSON query-manifest label. Optional for pg_schema_snapshot.
       visibility: Optional Bazel visibility.
       **kwargs: Additional common rule attributes.
     """
@@ -128,6 +131,7 @@ def pg_query_set(name, srcs, manifest, visibility = None, **kwargs):
 def _module_path(module_prefix):
     if not module_prefix:
         fail("module_prefix must not be empty")
+
     # Lean accepts PascalCase keywords anywhere in a dotted name.
     if module_prefix in ["Prop", "Sort", "StateRefT", "Type"]:
         fail("module_prefix %s is a Lean keyword. Use a qualified name or %sValue" % (module_prefix, module_prefix))
@@ -370,6 +374,8 @@ fi
 
 def _lean_pg_generate_impl(ctx):
     query_info = ctx.attr.queries[PgQuerySetInfo]
+    if not query_info.manifest:
+        fail("lean_pg_library requires a pg_query_set with a manifest")
     module_path = _module_path(ctx.attr.module_prefix)
 
     types_out = ctx.actions.declare_file(module_path + "/Types.lean")
@@ -526,12 +532,11 @@ _lean_pg_generate = rule(
     },
 )
 
-def _pg_compat_snapshot_impl(ctx):
-    database = ctx.attr.database[LeanPgGenInfo]
+def _snapshot(ctx, database, catalog_query = None):
     if ctx.attr.major not in database.server_majors:
         fail("PostgreSQL major %s is not accepted by %s (accepted: %s)" % (
             ctx.attr.major,
-            ctx.attr.database.label,
+            ctx.label,
             database.server_majors,
         ))
     ir_out = ctx.actions.declare_file(ctx.label.name + ".pgir.json")
@@ -546,8 +551,10 @@ def _pg_compat_snapshot_impl(ctx):
     args.add(database.module_prefix)
     args.add("--canonical-major")
     args.add(ctx.attr.major)
-    args.add("--manifest")
-    args.add(database.manifest)
+    inputs = database.migrations + database.query_srcs
+    if database.manifest:
+        args.add("--manifest", database.manifest)
+        inputs = inputs + [database.manifest]
     for major in database.server_majors:
         args.add("--server-major")
         args.add(major)
@@ -568,6 +575,14 @@ def _pg_compat_snapshot_impl(ctx):
     args.add(contract_out)
     args.add("--compatibility-out")
     args.add(compatibility_out)
+    outputs = [ir_out, contract_out, compatibility_out]
+    catalog = None
+    if catalog_query:
+        catalog = ctx.actions.declare_file(ctx.label.name + ".catalog.json")
+        inputs = inputs + [catalog_query]
+        outputs.append(catalog)
+        args.add("--catalog-query", catalog_query)
+        args.add(catalog)
 
     postgres_files = ctx.files.postgres
     initdb = _find_postgres_tool(postgres_files, "initdb")
@@ -597,10 +612,8 @@ def _pg_compat_snapshot_impl(ctx):
             ctx.executable._generator.path,
             args,
         ],
-        inputs = depset(
-            direct = database.migrations + database.query_srcs + [database.manifest],
-        ),
-        outputs = [ir_out, contract_out, compatibility_out],
+        inputs = depset(inputs),
+        outputs = outputs,
         tools = depset(
             direct = postgres_files + socat_files + coreutils_files + [ctx.executable._generator],
         ),
@@ -608,42 +621,81 @@ def _pg_compat_snapshot_impl(ctx):
         execution_requirements = {
             "block-network": "1",
         },
-        mnemonic = "LeanPgCompatProbe",
-        progress_message = "Probing %s with PostgreSQL %s" % (ctx.attr.database.label, ctx.attr.major),
+        mnemonic = "LeanPgSnapshot",
+        progress_message = "Probing %s with PostgreSQL %s" % (ctx.label, ctx.attr.major),
     )
     return [
-        DefaultInfo(files = depset([ir_out, contract_out, compatibility_out])),
-        _PgCompatSnapshotInfo(schema_ir = ir_out, major = ctx.attr.major),
+        DefaultInfo(files = depset(outputs)),
+        OutputGroupInfo(
+            schema_ir = depset([ir_out]),
+            catalog = depset([catalog] if catalog else []),
+            contract_hash = depset([contract_out]),
+            compatibility_hash = depset([compatibility_out]),
+        ),
+        PgSchemaSnapshotInfo(
+            schema_ir = ir_out,
+            major = ctx.attr.major,
+            catalog = catalog,
+            contract_hash = contract_out,
+            compatibility_hash = compatibility_out,
+        ),
     ]
+
+def _pg_compat_snapshot_impl(ctx):
+    return _snapshot(ctx, ctx.attr.database[LeanPgGenInfo])
+
+def _pg_schema_snapshot_impl(ctx):
+    queries = ctx.attr.queries[PgQuerySetInfo]
+    return _snapshot(ctx, struct(
+        module_prefix = "Snapshot",
+        migrations = ctx.files.migrations,
+        schemas = ctx.attr.schemas,
+        query_names = queries.lean_names,
+        query_srcs = queries.srcs,
+        manifest = queries.manifest,
+        server_majors = ctx.attr.server_majors,
+    ), ctx.file.catalog_query)
+
+_SNAPSHOT_ATTRS = {
+    "postgres": attr.label(
+        mandatory = True,
+        allow_files = True,
+        cfg = "exec",
+    ),
+    "major": attr.int(mandatory = True),
+    "_generator": attr.label(
+        default = "@lean-pgx//lean/Pgx/Codegen:pgx_codegen",
+        executable = True,
+        cfg = "exec",
+    ),
+    "_socat": attr.label(
+        default = "@lean_pgx_socat//:toolchain",
+        allow_files = True,
+        cfg = "exec",
+    ),
+    "_coreutils": attr.label(
+        default = "@lean_pgx_coreutils//:toolchain",
+        allow_files = True,
+        cfg = "exec",
+    ),
+}
 
 _pg_compat_snapshot = rule(
     implementation = _pg_compat_snapshot_impl,
-    attrs = {
-        "database": attr.label(
-            mandatory = True,
-            providers = [LeanPgGenInfo],
-        ),
-        "postgres": attr.label(
-            mandatory = True,
-            allow_files = True,
-            cfg = "exec",
-        ),
-        "major": attr.int(mandatory = True),
-        "_generator": attr.label(
-            default = "@lean-pgx//lean/Pgx/Codegen:pgx_codegen",
-            executable = True,
-            cfg = "exec",
-        ),
-        "_socat": attr.label(
-            default = "@lean_pgx_socat//:toolchain",
-            allow_files = True,
-            cfg = "exec",
-        ),
-        "_coreutils": attr.label(
-            default = "@lean_pgx_coreutils//:toolchain",
-            allow_files = True,
-            cfg = "exec",
-        ),
+    attrs = _SNAPSHOT_ATTRS | {
+        "database": attr.label(mandatory = True, providers = [LeanPgGenInfo]),
+    },
+)
+
+_pg_schema_snapshot = rule(
+    implementation = _pg_schema_snapshot_impl,
+    provides = [PgSchemaSnapshotInfo],
+    attrs = _SNAPSHOT_ATTRS | {
+        "migrations": attr.label_list(allow_files = [".sql"], mandatory = True),
+        "queries": attr.label(mandatory = True, providers = [PgQuerySetInfo]),
+        "schemas": attr.string_list(),
+        "server_majors": attr.int_list(mandatory = True),
+        "catalog_query": attr.label(allow_single_file = [".sql"]),
     },
 )
 
@@ -656,7 +708,7 @@ def _shell_quote(value):
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 def _pg_compat_compare_test_impl(ctx):
-    snapshots = [target[_PgCompatSnapshotInfo].schema_ir for target in ctx.attr.snapshots]
+    snapshots = [target[PgSchemaSnapshotInfo].schema_ir for target in ctx.attr.snapshots]
     if len(snapshots) < 2:
         fail("pg_compat_test needs at least two PostgreSQL snapshots")
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
@@ -680,7 +732,7 @@ _pg_compat_compare_test = rule(
     attrs = {
         "snapshots": attr.label_list(
             mandatory = True,
-            providers = [_PgCompatSnapshotInfo],
+            providers = [PgSchemaSnapshotInfo],
         ),
         "_compare": attr.label(
             default = "@lean-pgx//lean/Pgx/Codegen:pgx_compare",
@@ -838,7 +890,8 @@ def _validate_majors(majors, argument):
         seen[major] = True
     return selected
 
-def _postgres_for_major(major):
+def postgres_toolchain(major):
+    """Return the label of the pinned PostgreSQL distribution for custom live tests."""
     _validate_major(major, "major")
     return _POSTGRES_BY_MAJOR[major]
 
@@ -852,6 +905,42 @@ def _generation_label(database):
         target = value.rsplit("/", 1)[-1]
         return value + ":" + target + "_gen"
     return value + "_gen"
+
+def pg_schema_snapshot(
+        name,
+        migrations,
+        queries,
+        schemas = None,
+        catalog_query = None,
+        major = 18,
+        postgres = None,
+        server_majors = None,
+        **kwargs):
+    """Exposes PostgreSQL's symbolic schema and prepared statements to other generators.
+
+    Args:
+      name: Snapshot target name.
+      migrations: Ordered DDL migration labels.
+      queries: A pg_query_set. Without a manifest, infer positional arguments and many rows.
+      schemas: Optional schema list and search path. Omit for all user schemas and pg_catalog lookup.
+      catalog_query: Optional single SQL observation to execute read-only and export as JSON rows.
+      major: PostgreSQL major to run.
+      postgres: Optional matching PostgreSQL distribution override.
+      server_majors: Supported server majors, defaults to 17 and 18.
+      **kwargs: Additional common rule attributes, including visibility.
+    """
+    _validate_major(major, "major")
+    _pg_schema_snapshot(
+        name = name,
+        migrations = migrations,
+        queries = queries,
+        schemas = schemas or [],
+        catalog_query = catalog_query,
+        major = major,
+        postgres = postgres if postgres != None else postgres_toolchain(major),
+        server_majors = _validate_majors(server_majors, "server_majors"),
+        **kwargs
+    )
 
 def lean_pg_library(
         name,
@@ -896,7 +985,7 @@ def lean_pg_library(
         queries = queries,
         schemas = schemas,
         canonical_major = canonical_major,
-        postgres = postgres if postgres != None else _postgres_for_major(canonical_major),
+        postgres = postgres if postgres != None else postgres_toolchain(canonical_major),
         server_majors = selected_majors,
         visibility = visibility,
     )
@@ -938,9 +1027,7 @@ def pg_compat_test(
     if len(selected_majors) < 2:
         fail("pg_compat_test requires at least two PostgreSQL majors")
     selected_postgres = (
-        [_postgres_for_major(major) for major in selected_majors]
-        if postgres == None
-        else postgres
+        [postgres_toolchain(major) for major in selected_majors] if postgres == None else postgres
     )
     if len(selected_majors) != len(selected_postgres):
         fail("pg_compat_test majors and postgres lists must have equal length")
@@ -1002,7 +1089,7 @@ def pg_live_test(
         runner = runner,
         url_stdin = url_stdin,
         major = major,
-        postgres = postgres if postgres != None else _postgres_for_major(major),
+        postgres = postgres if postgres != None else postgres_toolchain(major),
         runner_args = [] if args == None else args,
         data = [] if data == None else data,
         tags = tags,
