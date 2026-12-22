@@ -284,6 +284,7 @@ private def float4Tests : IO Unit := do
   for (decimal, value) in #[
       ("7.038531e-26", (Float32.ofBits 0x15ae43fd).toFloat),
       ("+1.25E+2", 125.0), ("0", 0.0), ("-0", -0.0),
+      ("-.5", -0.5), ("2.e+1", 20.0),
       ("1e-45", (Float32.ofBits 0x00000001).toFloat),
       ("-1e-45", (Float32.ofBits 0x80000001).toFloat),
       ("3.4028235e+38", (Float32.ofBits 0x7f7fffff).toFloat),
@@ -296,7 +297,8 @@ private def float4Tests : IO Unit := do
   for value in (#[1e39, -1e39, 1e-49, -1e-49] : Array Float) do
     assert! (encode value matches .error (.encode _))
     assert! (float4ComponentText value matches .error (.encode _))
-  for decimal in #["1e39", "-1e-49", "", ".", "1.2.3", "1e", "1e+-2", "1e2E3", "1_2"] do
+  for decimal in #["1e39", "-1e-49", "", ".", "1.2.3", "1e", "1e+-2", "1e2E3",
+      "1_2", "1.0_0", "1e1_0"] do
     assert! (decode decimal matches .error (.decode _))
 
 private def resolvedCodecTests : IO Unit := do

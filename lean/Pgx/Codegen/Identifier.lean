@@ -1,3 +1,5 @@
+import CommonUtils.Text.Ascii
+
 /-!
 # Lean source identifiers
 
@@ -9,26 +11,10 @@ when two source names normalize to the same spelling.
 
 namespace Pgx.Codegen.Identifier
 
-private def isAsciiLower (c : Char) : Bool :=
-  'a' <= c && c <= 'z'
-
-private def isAsciiUpper (c : Char) : Bool :=
-  'A' <= c && c <= 'Z'
-
-private def isAsciiDigit (c : Char) : Bool :=
-  '0' <= c && c <= '9'
-
-private def isAsciiAlpha (c : Char) : Bool :=
-  isAsciiLower c || isAsciiUpper c
-
-private def asciiUpper (c : Char) : Char :=
-  if isAsciiLower c then Char.ofNat (c.toNat - 'a'.toNat + 'A'.toNat) else c
-
-private def asciiLower (c : Char) : Char :=
-  if isAsciiUpper c then Char.ofNat (c.toNat - 'A'.toNat + 'a'.toNat) else c
+open CommonUtils.Text
 
 private def encodedChar (c : Char) : String :=
-  if isAsciiAlpha c || isAsciiDigit c then
+  if Ascii.isAlnum c then
     String.singleton c
   else if c == '_' then
     "_"
@@ -45,15 +31,10 @@ private def capitalizeWordsAux : List Char → Bool → List Char
   | [], _ => []
   | '_' :: rest, _ => capitalizeWordsAux rest true
   | c :: rest, capitalize =>
-      (if capitalize then asciiUpper c else c) :: capitalizeWordsAux rest false
+      (if capitalize then c.toUpper else c) :: capitalizeWordsAux rest false
 
 private def capitalizeWords (source : String) : String :=
   String.ofList (capitalizeWordsAux (ascii source).toList true)
-
-private def startsWithDigit (source : String) : Bool :=
-  match source.toList with
-  | c :: _ => isAsciiDigit c
-  | [] => false
 
 /-- Lean 4.35's alphanumeric parser tokens and common command tokens.
 Generated spellings that hit this list receive a readable suffix. -/
@@ -78,7 +59,7 @@ def reserved : Array String := #[
 
 private def validStart (fallback source : String) : String :=
   let source := if source.isEmpty then fallback else source
-  if startsWithDigit source then "n" ++ source else source
+  if source.front?.any Ascii.isDigit then "n" ++ source else source
 
 /-- Lean accepts keywords such as `Type` in any segment of a dotted name. -/
 def qualifiedModuleSegment (source : String) (fallback : String := "Generated") : String :=
@@ -102,7 +83,7 @@ def lowerCamel (source : String) (fallback : String := "value") : String :=
   let value := capitalizeWords source
   let value := match value.toList with
     | [] => ""
-    | c :: rest => String.ofList (asciiLower c :: rest)
+    | c :: rest => String.ofList (c.toLower :: rest)
   avoidReserved fallback value
 
 /-- A deterministic allocator for one Lean namespace. -/

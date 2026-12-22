@@ -17,7 +17,11 @@ lean_library(
 lean_library(
     name = "source_meaning",
     srcs = ["SourceMeaning.lean"],
-    deps = [":source_syntax", "//lean/Pgx:ir"],
+    deps = [
+        ":source_syntax",
+        "//lean/Pgx:ir",
+        "@lean_common_utils//lean/CommonUtils/Digits:core",
+    ],
     strip_module_prefix = "lean",
     visibility = ["//lean:internal"],
 )
@@ -61,7 +65,7 @@ lean_assurance_test(
     name = "source_assurance",
     allowed_axioms = PGX_ALLOWED_AXIOMS,
     module_prefixes = ["Pgx"],
-    unaudited_module_prefixes = ["Pg", "TLS13", "Tls", "HaclStar"],
+    unaudited_module_prefixes = ["Pg", "TLS13", "Tls", "HaclStar", "CommonUtils"],
     policy_mode = "exact",
     principal_theorems = SOURCE_PRINCIPAL_TYPES.keys(),
     principal_theorem_types = SOURCE_PRINCIPAL_TYPES,

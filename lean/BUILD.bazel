@@ -31,13 +31,14 @@ lean_library(
 )
 
 # Exact policy for the public Pgx runtime and relational-logic surface. The
-# imported Pg/TLS stack is audited in its owning repositories; every Pgx
+# external libraries are audited in their owning repositories. Every Pgx
 # module, principal statement, and trust-boundary inventory is pinned here.
 lean_assurance_test(
     name = "pgx_assurance",
     allowed_axioms = PGX_ALLOWED_AXIOMS,
     module_prefixes = ["Pgx"],
     unaudited_module_prefixes = [
+        "CommonUtils",
         "HaclStar",
         "Pg",
         "TLS13",

@@ -33,6 +33,8 @@ lean_library(
     deps = [
         "//lean/Pgx/Constraint:semantics",
         "//lean/Pgx:ir",
+        "@lean_common_utils//lean/CommonUtils/Digits:core",
+        "@lean_common_utils//lean/CommonUtils/Numbers:decimal",
         "@pg_lean//:pg_lean",
     ],
     strip_module_prefix = "lean",

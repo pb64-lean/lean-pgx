@@ -149,7 +149,8 @@ modules. It pins the allowed standard
 axioms, principal theorem statements, partial-definition inventory, absence of
 unsafe/extern/opaque declarations, and native targets inherited from the
 separately audited pg-lean/TLS dependency stack. Any change to that inventory
-must update the reviewed policy explicitly.
+must update the reviewed policy explicitly. `lean-common-utils` audits the
+shared digit, decimal, and ASCII helpers separately.
 
 `//lean/Pgx/Constraint:source_assurance` separately pins the independent source
 recognizer, actual parser admission, checked lowering, scalar evaluation, and

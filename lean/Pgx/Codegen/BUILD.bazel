@@ -7,6 +7,7 @@ package(default_visibility = ["//visibility:private"])
 lean_library(
     name = "identifier",
     srcs = ["Identifier.lean"],
+    deps = ["@lean_common_utils//lean/CommonUtils/Text:ascii"],
     strip_module_prefix = "lean",
     visibility = ["//lean:internal"],
 )
@@ -42,6 +43,7 @@ lean_library(
 lean_library(
     name = "sql",
     srcs = ["Sql.lean"],
+    deps = ["@lean_common_utils//lean/CommonUtils/Text:ascii"],
     strip_module_prefix = "lean",
     visibility = ["//lean:internal"],
 )

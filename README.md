@@ -63,15 +63,15 @@ See [Support](docs/support.md) for the exact boundary and
 - A Linux or macOS POSIX host with Bash and Bazel directory runfiles enabled.
   Windows and manifest-only runfiles are not currently supported.
 
-The standalone checkout fetches `rules_lean`, `pg-lean`, and `tls13-lean` from
-integrity-pinned public GitHub archives. For Lake builds and editor support,
+The standalone checkout fetches `rules_lean`, `lean-common-utils`, `pg-lean`, and
+`tls13-lean` from integrity-pinned GitHub archives. For Lake builds and editor support,
 use Elan to install the Lean 4.35.0 toolchain named in [`lean-toolchain`](lean-toolchain).
 Bazel is the authoritative build. Lake supplies the editor project model.
 
 ## Source-checkout consumer setup
 
 Until releases are published, point the consuming root module at a `lean-pgx`
-checkout in any location. Declare the three public archive overrides and register
+checkout in any location. Declare the archive overrides and register
 the pinned Lean 4.35.0 toolchain in the consuming module. The `lean-pgx` module
 extension supplies the pinned PostgreSQL, `socat`, and lifecycle tools. See the
 complete configuration in [Getting started](docs/getting-started.md#2-add-the-bazel-modules).

@@ -7,6 +7,15 @@ open Pgx.Constraint
 set_option maxRecDepth 100000
 set_option maxHeartbeats 1000000
 
+example : SourceMeaning.decimalNatural [] = none := by decide +kernel
+
+example : SourceMeaning.decimalInteger "+007" = some 7 := by decide +kernel
+
+example : SourceMeaning.decimalInteger "-012" = some (-12) := by decide +kernel
+
+example : ["+", "-", "+-1", "1_2", " 1", "１"].all
+    (fun s => (SourceMeaning.decimalInteger s).isNone) = true := by decide +kernel
+
 example : SourceSyntax.recognizes "CHECK (VALUE IS NOT NULL)"
     (.isNull true (.identifier ["value"])) true = true := by decide +kernel
 

@@ -20,6 +20,9 @@ require «tls13-lean» from git
 require «pg-lean» from git
   "https://github.com/pb64-lean/pg-lean.git" @ "6893e380118bd23811f8eb8c7f323efe10931758"
 
+require «lean-common-utils» from git
+  "https://github.com/pb64-lean/lean-common-utils.git" @ "1127e3438dcabe2920224714008a75466d5ea123"
+
 @[default_target]
 lean_lib «Pgx» where
   srcDir := "lean"

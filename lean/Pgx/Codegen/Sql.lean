@@ -1,7 +1,8 @@
+import CommonUtils.Text.Ascii
+
 namespace Pgx.Codegen
 
-private def sqlSpace (c : Char) : Bool :=
-  c.isWhitespace || c == '\x0b' || c == '\x0c'
+open CommonUtils.Text
 
 private def skipTrivia : List Char → Nat → Bool → List Char
   | [], _, _ => []
@@ -10,7 +11,7 @@ private def skipTrivia : List Char → Nat → Bool → List Char
   | '*' :: '/' :: rest, depth + 1, false => skipTrivia rest depth false
   | _ :: rest, depth + 1, false => skipTrivia rest (depth + 1) false
   | '-' :: '-' :: rest, 0, false => skipTrivia rest 0 true
-  | c :: rest, 0, false => if sqlSpace c then skipTrivia rest 0 false else c :: rest
+  | c :: rest, 0, false => if Ascii.isWhitespace c then skipTrivia rest 0 false else c :: rest
 
 -- PostgreSQL scan.l's quotecontinue requires a newline and allows only
 -- whitespace and line comments between quotes. Block comments end the token.
@@ -19,7 +20,7 @@ private def quoteContinuation? : List Char → Bool → Bool → Option (List Ch
   | _ :: rest, _, true | '-' :: '-' :: rest, _, false => quoteContinuation? rest false true
   | '\'' :: rest, true, false => some rest
   | c :: rest, newline, false =>
-    if sqlSpace c then quoteContinuation? rest newline false else none
+    if Ascii.isWhitespace c then quoteContinuation? rest newline false else none
   | [], _, _ => none
 
 private def identStart (c : Char) : Bool :=

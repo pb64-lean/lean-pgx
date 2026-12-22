@@ -3,6 +3,8 @@ module
 public import Pgx.IR
 public import Pgx.Constraint.Semantics
 public import Pg
+import CommonUtils.Digits.Core
+import CommonUtils.Numbers.Decimal
 
 public section
 
@@ -488,34 +490,24 @@ def fromDecodeStringError : Except String α → Except Error α
   | .ok value => .ok value
   | .error message => .error (.decode message)
 
-private def splitFloatSign (s : String) : Bool × String :=
-  if s.startsWith "-" then (true, (s.drop 1).toString)
-  else if s.startsWith "+" then (false, (s.drop 1).toString)
-  else (false, s)
-
+open CommonUtils.Numbers in
 /-- PostgreSQL prints the shortest decimal at the component's own width.
 Parsing through binary64 can double-round a float4, e.g. 7.038531e-26. -/
 private def parseFloat4 (value : String) : Except Error Float32 := do
-  let (negative, body) := splitFloatSign value
-  if body == "NaN" then return Float32.nan
-  if body == "Infinity" || body == "inf" then
+  let (negative, body) := Decimal.splitSign value.toList
+  if body == "NaN".toList then return Float32.nan
+  if body == "Infinity".toList || body == "inf".toList then
     return if negative then -Float32.inf else Float32.inf
   let invalid := Error.decode "invalid float4 text"
-  -- Lean's natural number parser also permits digit separators.
-  if body.contains '_' then throw invalid
-  let (mantissa, exponent) ← match body.splitToList (fun c => c == 'e' || c == 'E') with
+  let (mantissa, exponent) ← match body.splitOnP (fun c => c == 'e' || c == 'E') with
     | [m] => pure (m, (0 : Int))
     | [m, e] => do
-      let (neg, digits) := splitFloatSign e
-      let some n := digits.toNat? | throw invalid
+      let (neg, digits) := Decimal.splitSign e
+      let some n := CommonUtils.Digits.natOfDigitsFull digits | throw invalid
       pure (m, if neg then -Int.ofNat n else Int.ofNat n)
     | _ => throw invalid
-  let (whole, fraction) ← match mantissa.splitOn "." with
-    | [i] => pure (i, "")
-    | [i, f] => pure (i, f)
-    | _ => throw invalid
-  let some digits := (whole ++ fraction).toNat? | throw invalid
-  let scale := exponent - Int.ofNat fraction.length
+  let some (digits, places) := Decimal.parseUnsigned? mantissa | throw invalid
+  let scale := exponent - Int.ofNat places
   let parsed := Float32.ofScientific digits (scale < 0) scale.natAbs
   if parsed.isInf then throw (.decode "float4 overflow")
   if digits != 0 && parsed == 0 then throw (.decode "float4 underflow")

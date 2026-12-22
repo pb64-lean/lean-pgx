@@ -6,6 +6,7 @@ def main : IO Unit := do
   for sql in #[
       "; /* outer /* nested */ */ cOpY \"to\" (a, b) FROM -- data\rStDiN;",
       "COPY app.from (id) FROM STDIN", "COPY app.to TO STDOUT",
+      "COPY\x0bt FROM\x0cSTDIN",
       "DO LANGUAGE E'plpgsql' 'BEGIN NULL; END; --\\'; COPY (SELECT 1) TO STDOUT;",
       "DO LANGUAGE E'plpgsql' /*\n*/ 'BEGIN NULL; END; --\\'; COPY (SELECT 1) TO STDOUT;",
       "SELECT 'a'\n'\\'; COPY t FROM stdin",

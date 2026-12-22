@@ -6,7 +6,7 @@ stable release or Bazel Central Registry entry is promised yet.
 
 ## 1. Prepare the workspace
 
-Clone `lean-pgx` to a location of your choice. Bazel fetches its three Lean
+Clone `lean-pgx` to a location of your choice. Bazel fetches its Lean
 dependencies from the public archives listed below.
 
 Install Nix and Bazel or Bazelisk. `lean-pgx` currently selects Bazel 8.5 in
@@ -23,7 +23,7 @@ toolchain.
 ## 2. Add the Bazel modules
 
 Set the path in the consuming root `MODULE.bazel` to your `lean-pgx` checkout.
-Bzlmod reads overrides from the root module, so include all three archive pins.
+Bzlmod reads overrides from the root module, so include all the archive pins below.
 
 ```starlark
 bazel_dep(name = "lean-pgx", version = "0.1.0")
@@ -49,6 +49,14 @@ archive_override(
     urls = ["https://github.com/pb64-lean/tls13-lean/archive/312608d9c8d11cab91c4f7af35839dff1dd37536.tar.gz"],
     strip_prefix = "tls13-lean-312608d9c8d11cab91c4f7af35839dff1dd37536",
     integrity = "sha256-o8V+d1DkjUMJH42VpuXXyrpa6cl07B3ONyDizAER/FE=",
+)
+
+bazel_dep(name = "lean-common-utils", version = "0.1.0", repo_name = "lean_common_utils")
+archive_override(
+    module_name = "lean-common-utils",
+    integrity = "sha256-Nh+ief3YtcykINvzv3fBifQQxXNXCIyzR+IXv6gaxvM=",
+    strip_prefix = "lean-common-utils-1127e3438dcabe2920224714008a75466d5ea123",
+    urls = ["https://github.com/pb64-lean/lean-common-utils/archive/1127e3438dcabe2920224714008a75466d5ea123.tar.gz"],
 )
 
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")

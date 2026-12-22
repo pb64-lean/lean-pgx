@@ -2,6 +2,7 @@ module
 
 public import Pgx.Constraint.SourceSyntax
 public import Pgx.IR
+public import CommonUtils.Digits.Core
 
 @[expose] public section
 
@@ -316,14 +317,12 @@ def Context.Observes (context : Context) (environment : Environment) : Prop :=
     ∀ value, environment input = some value → info.scalar.Observes value
 
 def decimalNatural (digits : List Char) : Option Nat :=
-  if digits.isEmpty then none else digits.foldlM (init := 0) fun value digit =>
-    if digit.isDigit then some (10 * value + (digit.toNat - 48)) else none
+  CommonUtils.Digits.natOfDigitsFull digits
 
 def decimalInteger (text : String) : Option Int :=
   match text.toList with
-  | '-' :: digits => (decimalNatural digits).map fun value => -(Int.ofNat value)
   | '+' :: digits => (decimalNatural digits).map Int.ofNat
-  | digits => (decimalNatural digits).map Int.ofNat
+  | digits => CommonUtils.Digits.intOfDigits? digits
 
 def integralLiteral (value : String) (expected : Option TypeInfo) : Option ResolvedValue := do
   let integer ← decimalInteger value
